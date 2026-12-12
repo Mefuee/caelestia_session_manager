@@ -83,9 +83,10 @@ ask_yes() {
 # ── 1. systemd units ──────────────────────────────────────────────────────
 info "Stopping and removing systemd units"
 if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user disable --now hyprland-session-save.timer 2>/dev/null || true
+    systemctl --user disable --now hyprland-session-save.timer hyprland-session-save-on-exit.service 2>/dev/null || true
 fi
-rm -f -- "$UNITS_DIR/hyprland-session-save.service" "$UNITS_DIR/hyprland-session-save.timer"
+rm -f -- "$UNITS_DIR/hyprland-session-save.service" "$UNITS_DIR/hyprland-session-save.timer" \
+    "$UNITS_DIR/hyprland-session-save-on-exit.service"
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload 2>/dev/null || true
     systemctl --user reset-failed 2>/dev/null || true

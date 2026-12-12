@@ -19,9 +19,18 @@ settles correctly.
 - **Launch command auto-detection**: config overrides → `.desktop` files
   (including Flatpak exports and `$XDG_DATA_DIRS`) → live `/proc/<pid>/cmdline`
 - **Terminals reopen where they were** — `foot`, `kitty`, `konsole` and
-  `Alacritty` out of the box, extensible via config
+  `Alacritty` out of the box, including foreground commands such as `btop`
+  and editor arguments such as `vim /path/to/file`
+- **Browser tabs restore automatically** — Firefox/Zen profiles are configured
+  to reopen previous windows and tabs; Chromium-family browsers get
+  `--restore-last-session`
+- **Save on logout/shutdown** — synchronous `hyprland.shutdown` hook plus a
+  systemd user service as a fallback
 - **Single-instance aware** — `steam`, `discord`, … are launched once even if
   several of their windows were open
+- **Exact dwindle layouts** — per-workspace tile positions, split directions
+  and ratios are reconstructed from saved geometry; multi-monitor workspace
+  assignments are restored when the saved monitor is connected
 - Handles splash screens (re-assigns the real window when the splash
   disappears) and re-checks placement after everything settles
 - XDG Base Directory layout, atomic session writes, automatic log rotation
@@ -37,7 +46,8 @@ settles correctly.
          │              HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR …
          └─ python3 session_manager.py restore
              ├─ relaunch every saved app (terminals with their cwd)
-             ├─ move each new window to its saved workspace
+             ├─ move each window to its saved workspace and monitor
+             ├─ rebuild dwindle trees, tile sizes and split ratios
              ├─ restore floating size / position
              ├─ verify placement, retry stragglers
              └─ "shake" special workspaces so Hyprland recalculates layout
@@ -45,6 +55,9 @@ settles correctly.
  every 60 s (systemd user timer)
  └─ python3 session_manager.py save
      └─ ~/.local/state/hyprland-session-manager/session.json
+
+ Hyprland shuts down / systemd user session stops
+ └─ python3 session_manager.py save
 ```
 
 The `import-environment` step is what lets the *systemd user manager* (and
@@ -59,7 +72,6 @@ outside a Hyprland session.
 | Hyprland 0.55+ (Lua config era) | everything | the manager drives Hyprland with expression-style `hyprctl dispatch` calls (`hl.dsp.*`) |
 | python3 ≥ 3.8 | everything | standard library only |
 | systemd | autosave timer | user units; the installer warns if the user manager is unreachable |
-| procps (`pgrep`) | terminal cwd | optional, recommended |
 | Caelestia | auto-restore hook | optional — see [Without Caelestia](#without-caelestia) |
 
 ## Quick start
@@ -80,8 +92,8 @@ a `git pull`) — user files are never overwritten.
 
 Step by step:
 
-1. **Checks dependencies.** `python3` ≥ 3.7 is a hard requirement; missing
-   `hyprctl` / `pgrep` / `readlink` / `systemctl` produce warnings only, so
+1. **Checks dependencies.** `python3` ≥ 3.8 is a hard requirement; missing
+   `hyprctl` / `systemctl` produce warnings only, so
    the installer also works inside dotfiles bootstrap scripts. `--force`
    skips the hard check.
 
@@ -100,6 +112,8 @@ Step by step:
      guarded by `ConditionEnvironment=HYPRLAND_INSTANCE_SIGNATURE`
    - `hyprland-session-save.timer` — first run 90 s after the timer
      activates, then every 60 s (`AccuracySec=5s`)
+   - `hyprland-session-save-on-exit.service` — saves when the user session
+     stops; the Caelestia hook also saves synchronously on `hyprland.shutdown`
 
 4. **Creates the user config — only if it does not exist** —
    `~/.config/hyprland-session-manager/config.json` from
@@ -162,14 +176,17 @@ to defaults, and a missing file is fine too.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `restore_timeout` | int | `45` | seconds to wait for restored windows to appear |
-| `settle_seconds` | int | `20` | quiet period after the last window before the final placement check |
+| `restore_timeout` | int | `45` | maximum seconds to wait for each restored window |
+| `startup_delay` | int | `1` | initial delay before launching applications |
+| `settle_seconds` | int | `2` | quiet period after the last window before the final placement check |
 | `terminal_shell` | string | basename of `$SHELL` | shell launched inside restored terminals |
 | `launch_commands` | object | `{}` | per-class launch commands, highest priority |
 | `ignore_classes` | list | `["", "xdg-desktop-portal-gtk", "xwaylandvideobridge"]` | window classes never saved — **replaces** the default list |
 | `single_instance` | list | `["steam", "discord", "spotify", "org.telegram.desktop", "thunderbird"]` | classes launched once even if several windows were saved — **replaces** the default list |
 | `terminals` | object | templates for `foot`, `kitty`, `konsole`, `Alacritty` | command templates; `{cwd}` and `{shell}` are substituted |
 | `refresh_special` | bool | `true` | toggle special workspaces after restore to fix their layout |
+| `restore_layout` | bool | `true` | reconstruct tiled layouts on `dwindle` workspaces; disable to use default placement |
+| `restore_browser_sessions` | bool | `true` | configure Firefox/Zen profile preferences and add Chromium's `--restore-last-session` |
 
 Merge semantics:
 
@@ -216,17 +233,47 @@ array — handy for inspecting or hand-tweaking a session:
     "class": "kitty",
     "cmd": null,
     "workspace": 2,
+    "monitor": "eDP-1",
+    "layout": "dwindle",
     "floating": false,
     "at": [0, 0],
     "size": [800, 500],
-    "cwd": "/home/user/projects"
+    "cwd": "/home/user/projects",
+    "command": "vim '/home/user/projects/main.py'"
   }
 ]
 ```
 
 `workspace` is a number for regular workspaces or `"special:name"` for
-special ones. For terminals `cmd` is unused — the `terminals` template
-rebuilds the command.
+special ones. `layout` records the workspace's tiled layout, and `monitor`
+records its monitor name. For terminals `cmd` is unused — the `terminals`
+template rebuilds the launch command. `cwd` is the shell's working directory;
+`command` is its foreground process with original arguments. After that command
+exits, an interactive shell remains open.
+
+Only arguments known to the process are restored: `vim file.txt` reopens that
+file, but buffers opened later through editor commands require editor-specific
+integration. Shell pipelines and terminal multiplexers may need manual tuning.
+
+### Tiled layout restoration
+
+For each `dwindle` workspace, the manager infers the binary split tree from
+window rectangles, opens windows in tree order and places each one with
+`preselect`. It then applies exact split ratios and corrects remaining size
+differences. Set `dwindle:preserve_split = true` so later relayouts keep the
+restored split directions. Sessions from older versions use the workspace's
+current layout and remain compatible.
+
+Other tiled layouts use Hyprland's default placement. Floating geometry and
+workspace assignment are restored independently of `restore_layout`.
+
+### Browser session restoration
+
+When Firefox or Zen appears in a saved session, the manager sets
+`browser.startup.page = 3` and `browser.sessionstore.resume_from_crash = true`
+in each profile's `user.js`. Existing unrelated preferences are preserved and
+unchanged files are not rewritten. Chromium, Chrome, Brave and Vivaldi are
+launched with `--restore-last-session`. Private windows do not get that flag.
 
 ## Manual usage
 
@@ -250,7 +297,7 @@ Everything the manager does is logged to
 | Windows land on wrong workspaces | raise `settle_seconds`; slow-loading apps need a bigger `restore_timeout` |
 | Special workspace layout looks wrong | keep `refresh_special` enabled |
 | Nothing is saved | `systemctl --user list-timers hyprland-session-save.timer`; is `HYPRLAND_INSTANCE_SIGNATURE` imported (did you log in through the Caelestia hook)? |
-| Terminal reopens in `$HOME` | the shell child of the terminal could not be probed — check that `pgrep` (procps) is installed |
+| Terminal reopens in `$HOME` | the shell child of the terminal could not be found in `/proc` |
 
 ## Uninstallation
 
@@ -272,8 +319,8 @@ Kept unless you agree (interactive) or pass `--purge`:
 
 ## Limitations
 
-- Tiled window layout is approximated by launch order and position — exact
-  tile geometry is not replayed
+- Exact tiled reconstruction currently supports `dwindle`; unusual overlapping
+  geometry falls back to Hyprland's default placement
 - Wayland apps map their windows asynchronously; splash screens are handled,
   but exotic launchers may need `launch_commands` entries
 - The session is snapshotted every 60 s, so the last minute before logout
@@ -283,8 +330,8 @@ Kept unless you agree (interactive) or pass `--purge`:
 
 ## Roadmap
 
-- [ ] save-on-exit hook for a perfectly fresh snapshot
-- [ ] monitor/geometry awareness for multi-head restores
+- [ ] editor-specific buffer and terminal-multiplexer state
+- [ ] geometry scaling when a saved monitor has a different resolution
 - [ ] config schema versioning
 
 ## Repository layout
@@ -304,12 +351,15 @@ Kept unless you agree (interactive) or pass `--purge`:
 ```sh
 tests/smoke.sh    # install → uninstall → reinstall over user files → uninstall,
                   # all inside a throwaway $HOME
+python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-CI (GitHub Actions) runs shellcheck, a Python syntax check, JSON validation
-and the smoke test on every push and pull request. The Python core is
-deliberately dependency-free — please keep it that way.
+CI (GitHub Actions) runs shellcheck, Python syntax and unit tests, JSON
+validation and the smoke test on every push and pull request. The Python core
+is deliberately dependency-free — please keep it that way.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The dwindle BSP inference and restoration planning are adapted
+from [hypr-persist](https://github.com/JonathanPitre/hypr-session-restore),
+under the [BSD 3-Clause License](LICENSE-hypr-persist).

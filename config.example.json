@@ -1,6 +1,7 @@
 {
   "restore_timeout": 45,
-  "settle_seconds": 20,
+  "startup_delay": 1,
+  "settle_seconds": 2,
   "terminal_shell": "fish",
   "launch_commands": {},
   "ignore_classes": [
@@ -21,5 +22,7 @@
     "konsole": "konsole --workdir {cwd} -e {shell}",
     "Alacritty": "alacritty --working-directory {cwd} -e {shell}"
   },
-  "refresh_special": true
+  "refresh_special": true,
+  "restore_layout": true,
+  "restore_browser_sessions": true
 }

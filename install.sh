@@ -43,9 +43,9 @@ Options:
   -h, --help      show this help
 
 What it does (in order):
-  1. checks dependencies (python3 >= 3.7 required, others are warnings)
+  1. checks dependencies (python3 >= 3.8 required, others are warnings)
   2. installs the program into ~/.local/share/hyprland-session-manager
-  3. installs the systemd user units (service + timer)
+  3. installs the systemd user units (periodic + shutdown saves)
   4. creates ~/.config/hyprland-session-manager/config.json only if missing
   5. appends the loader line to ~/.config/caelestia/hypr-user.lua only if
      it is not there yet (the rest of the file is never modified)
@@ -100,18 +100,6 @@ else
     warn "hyprctl not found — the manager only works inside a Hyprland session"
 fi
 
-if command -v pgrep >/dev/null 2>&1; then
-    ok "pgrep: $(command -v pgrep)"
-else
-    warn "pgrep (procps) not found — terminal working directories will not be restored"
-fi
-
-if command -v readlink >/dev/null 2>&1; then
-    ok "readlink: $(command -v readlink)"
-else
-    warn "readlink (coreutils) not found — terminal working directories will not be restored"
-fi
-
 if [ "$SKIP_SYSTEMD" -eq 0 ] && ! command -v systemctl >/dev/null 2>&1; then
     warn "systemctl not found — the autosave timer cannot be enabled"
 fi
@@ -120,6 +108,7 @@ fi
 info "Installing program files to $DATA_DIR"
 install -Dm 755 "$REPO_DIR/src/session_manager.py" "$DATA_DIR/src/session_manager.py"
 install -Dm 644 "$REPO_DIR/caelestia/session-manager.lua" "$DATA_DIR/config/session-manager.lua"
+install -Dm 644 "$REPO_DIR/LICENSE-hypr-persist" "$DATA_DIR/LICENSE-hypr-persist"
 
 # The lua hook invokes /usr/bin/python3; point it at the real interpreter
 # if python3 lives elsewhere (e.g. /usr/local/bin, Homebrew, Nix).
@@ -146,6 +135,8 @@ else
         "$UNITS_DIR/hyprland-session-save.service"
     install -Dm 644 "$REPO_DIR/systemd/hyprland-session-save.timer" \
         "$UNITS_DIR/hyprland-session-save.timer"
+    install -Dm 644 "$REPO_DIR/systemd/hyprland-session-save-on-exit.service" \
+        "$UNITS_DIR/hyprland-session-save-on-exit.service"
 fi
 
 # ── 4. User configuration (never overwritten) ────────────────────────────
@@ -186,14 +177,14 @@ if [ "$SKIP_SYSTEMD" -eq 1 ]; then
     :
 elif ! command -v systemctl >/dev/null 2>&1; then
     warn "systemctl not found — when it is available, run:"
-    printf '    systemctl --user daemon-reload && systemctl --user enable --now hyprland-session-save.timer\n'
+    printf '    systemctl --user daemon-reload && systemctl --user enable --now hyprland-session-save.timer hyprland-session-save-on-exit.service\n'
 elif ! systemctl --user daemon-reload 2>/dev/null; then
     warn "systemd user manager not reachable (no user session?) — after logging in run:"
-    printf '    systemctl --user daemon-reload && systemctl --user enable --now hyprland-session-save.timer\n'
-elif systemctl --user enable --now hyprland-session-save.timer 2>/dev/null; then
-    ok "autosave timer installed and enabled (first save in 90 s, then every 60 s)"
+    printf '    systemctl --user daemon-reload && systemctl --user enable --now hyprland-session-save.timer hyprland-session-save-on-exit.service\n'
+elif systemctl --user enable --now hyprland-session-save.timer hyprland-session-save-on-exit.service 2>/dev/null; then
+    ok "autosave timer and save-on-exit service installed and enabled"
 else
-    warn "could not enable hyprland-session-save.timer — check: systemctl --user status hyprland-session-save.timer"
+    warn "could not enable autosave units — check: systemctl --user status hyprland-session-save.timer hyprland-session-save-on-exit.service"
 fi
 
 # ── Summary ───────────────────────────────────────────────────────────────
@@ -204,6 +195,7 @@ Layout:
   program         $DATA_DIR
   user config     $CONF_DIR/config.json
   systemd units   $UNITS_DIR/hyprland-session-save.service + .timer
+  shutdown save   $UNITS_DIR/hyprland-session-save-on-exit.service
   caelestia hook  $CAELESTIA_HOOK
   session state   ~/.local/state/hyprland-session-manager/session.json
   log             ~/.cache/hyprland-session-manager/session-manager.log

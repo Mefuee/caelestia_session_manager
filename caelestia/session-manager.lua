@@ -17,3 +17,8 @@ hl.on("hyprland.start", function()
     local command = 'systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP XDG_SESSION_TYPE && /usr/bin/python3 "' .. script .. '" restore'
     hl.exec_cmd(command)
 end)
+
+-- Синхронно сохраняем окна до отключения IPC Hyprland.
+hl.on("hyprland.shutdown", function()
+    os.execute('/usr/bin/python3 "' .. script .. '" save')
+end)

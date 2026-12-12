@@ -1,0 +1,366 @@
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import re
+import tempfile
+import unittest
+from unittest import mock
+
+
+MODULE_PATH = Path(__file__).resolve().parents[1] / "src" / "session_manager.py"
+SPEC = importlib.util.spec_from_file_location("session_manager", MODULE_PATH)
+session_manager = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(session_manager)
+
+
+def entry(cls, x, y, w, h, workspace=1, **extra):
+    item = {
+        "class": cls,
+        "cmd": cls,
+        "workspace": workspace,
+        "layout": "dwindle",
+        "floating": False,
+        "at": [x, y],
+        "size": [w, h],
+    }
+    item.update(extra)
+    return item
+
+
+class DwindlePlanTests(unittest.TestCase):
+    def test_uneven_horizontal_split(self):
+        plan = session_manager.build_dwindle_plan([
+            (0, entry("a", 0, 0, 1152, 1080)),
+            (1, entry("b", 1152, 0, 768, 1080)),
+        ])
+        self.assertEqual([step["index"] for step in plan["steps"]], [0, 1])
+        self.assertEqual(plan["steps"][1]["direction"], "r")
+        self.assertAlmostEqual(plan["ratios"][0]["ratio"], 0.6)
+
+    def test_nested_right_heavy_layout(self):
+        plan = session_manager.build_dwindle_plan([
+            (0, entry("a", 0, 0, 960, 1080)),
+            (1, entry("b", 960, 0, 960, 540)),
+            (2, entry("c", 960, 540, 960, 540)),
+        ])
+        self.assertEqual([step["index"] for step in plan["steps"]], [0, 1, 2])
+        self.assertEqual(plan["steps"][1]["anchor"], 0)
+        self.assertEqual(plan["steps"][1]["direction"], "r")
+        self.assertEqual(plan["steps"][2]["anchor"], 1)
+        self.assertEqual(plan["steps"][2]["direction"], "d")
+
+    def test_nested_left_heavy_layout(self):
+        plan = session_manager.build_dwindle_plan([
+            (0, entry("a", 0, 0, 400, 540)),
+            (1, entry("b", 0, 540, 400, 540)),
+            (2, entry("c", 400, 0, 560, 1080)),
+        ])
+        self.assertEqual([step["index"] for step in plan["steps"]], [0, 2, 1])
+        self.assertEqual(plan["steps"][2]["direction"], "d")
+
+    def test_gaps_and_monitor_offset(self):
+        plan = session_manager.build_dwindle_plan([
+            (0, entry("a", 1925, 5, 950, 1070)),
+            (1, entry("b", 2885, 5, 950, 1070)),
+        ])
+        self.assertIsNotNone(plan)
+        self.assertEqual(len(plan["steps"]), 2)
+
+    def test_two_by_two_grid_has_internal_ratio_step(self):
+        plan = session_manager.build_dwindle_plan([
+            (0, entry("a", 0, 0, 700, 500)),
+            (1, entry("b", 0, 500, 700, 500)),
+            (2, entry("c", 700, 0, 300, 500)),
+            (3, entry("d", 700, 500, 300, 500)),
+        ])
+        self.assertEqual(len(plan["ratios"]), 2)
+        self.assertEqual(len(plan["pixel_ratios"]), 1)
+        self.assertAlmostEqual(plan["pixel_ratios"][0]["ratio"], 0.7)
+
+    def test_invalid_geometry_falls_back(self):
+        item = entry("a", 0, 0, 100, 100)
+        item["size"] = None
+        self.assertIsNone(session_manager.build_dwindle_plan([(0, item)]))
+
+
+class RestorePlanTests(unittest.TestCase):
+    def test_workspaces_have_independent_plans(self):
+        session = [
+            entry("a", 0, 0, 600, 1000, workspace=2),
+            entry("b", 600, 0, 400, 1000, workspace=2),
+            entry("c", 0, 0, 1000, 500, workspace=1),
+            entry("d", 0, 500, 1000, 500, workspace=1),
+        ]
+        with mock.patch.object(session_manager, "get_workspaces", return_value=[]), \
+                mock.patch.object(session_manager, "RESTORE_LAYOUT", True):
+            ordered, plans = session_manager.build_restore_plan(session)
+        self.assertEqual(set(plans), {"1", "2"})
+        self.assertEqual([index for index, _ in ordered], [2, 3, 0, 1])
+        self.assertEqual(plans["1"]["steps"][1]["direction"], "d")
+        self.assertEqual(plans["2"]["steps"][1]["direction"], "r")
+
+    def test_old_session_uses_current_layout(self):
+        session = [entry("a", 0, 0, 500, 1000), entry("b", 500, 0, 500, 1000)]
+        for item in session:
+            del item["layout"]
+        workspaces = [{"id": 1, "name": "1", "tiledLayout": "dwindle"}]
+        with mock.patch.object(session_manager, "get_workspaces", return_value=workspaces), \
+                mock.patch.object(session_manager, "RESTORE_LAYOUT", True):
+            _, plans = session_manager.build_restore_plan(session)
+        self.assertIn("1", plans)
+
+
+class BrowserTests(unittest.TestCase):
+    def test_firefox_preferences_enable_restore_without_touching_other_settings(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "profiles.ini").write_text(
+                "[Profile0]\nName=default\nIsRelative=1\nPath=default\n",
+                encoding="utf-8",
+            )
+            profile = Path(root, "default")
+            profile.mkdir()
+            user_js = profile / "user.js"
+            user_js.write_text(
+                'user_pref("browser.startup.page", 1);\n'
+                'user_pref("custom.setting", true);\n',
+                encoding="utf-8",
+            )
+            with mock.patch.object(session_manager, "log", lambda _: None):
+                session_manager.ensure_firefox_session_restore(root)
+                first = user_js.read_text(encoding="utf-8")
+                session_manager.ensure_firefox_session_restore(root)
+                second = user_js.read_text(encoding="utf-8")
+
+        self.assertIn('user_pref("browser.startup.page", 3);', first)
+        self.assertIn('user_pref("browser.sessionstore.resume_from_crash", true);', first)
+        self.assertIn('user_pref("custom.setting", true);', first)
+        self.assertEqual(first, second)
+
+    def test_chromium_restore_argument_is_added_once(self):
+        item = entry("chromium", 0, 0, 100, 100)
+        with mock.patch.object(session_manager, "RESTORE_BROWSER_SESSIONS", True):
+            command = session_manager.build_cmd(item)
+            private = session_manager.build_cmd(entry(
+                "chromium", 0, 0, 100, 100, cmd="chromium --private-window",
+            ))
+        self.assertEqual(command, "chromium --restore-last-session")
+        self.assertNotIn("restore-last-session", private)
+
+
+class TerminalTests(unittest.TestCase):
+    def processes(self, command_pid=None):
+        shell_tpgid = command_pid or 200
+        processes = {
+            100: {"pid": 100, "comm": "foot", "ppid": 1, "pgrp": 100, "tpgid": -1},
+            200: {"pid": 200, "comm": "fish", "ppid": 100, "pgrp": 200, "tpgid": shell_tpgid},
+        }
+        if command_pid:
+            processes[command_pid] = {
+                "pid": command_pid,
+                "comm": "vim" if command_pid == 301 else "btop",
+                "ppid": 200,
+                "pgrp": command_pid,
+                "tpgid": command_pid,
+            }
+        return processes
+
+    def test_idle_terminal_has_no_command(self):
+        with mock.patch.object(session_manager, "read_process_table", return_value=self.processes()), \
+                mock.patch.object(session_manager.os, "readlink", return_value="/home/user/project"):
+            cwd, command = session_manager.get_terminal_state(100)
+        self.assertEqual(cwd, "/home/user/project")
+        self.assertIsNone(command)
+
+    def test_foreground_btop_is_captured(self):
+        with mock.patch.object(session_manager, "read_process_table", return_value=self.processes(300)), \
+                mock.patch.object(session_manager.os, "readlink", return_value="/home/user"), \
+                mock.patch.object(session_manager, "cmdline_of", return_value="btop"):
+            cwd, command = session_manager.get_terminal_state(100)
+        self.assertEqual(cwd, "/home/user")
+        self.assertEqual(command, "btop")
+
+    def test_command_without_job_control_is_captured(self):
+        processes = self.processes(300)
+        processes[200]["tpgid"] = 200
+        processes[300]["pgrp"] = 200
+        with mock.patch.object(session_manager, "read_process_table", return_value=processes), \
+                mock.patch.object(session_manager.os, "readlink", return_value="/home/user"), \
+                mock.patch.object(session_manager, "cmdline_of", return_value="btop"):
+            _, command = session_manager.get_terminal_state(100)
+        self.assertEqual(command, "btop")
+
+    def test_vim_arguments_are_preserved(self):
+        with mock.patch.object(session_manager, "read_process_table", return_value=self.processes(301)), \
+                mock.patch.object(session_manager.os, "readlink", return_value="/home/user"), \
+                mock.patch.object(session_manager, "cmdline_of", return_value="vim '/tmp/a b.txt'"):
+            _, command = session_manager.get_terminal_state(100)
+        item = entry("foot", 0, 0, 100, 100, cwd="/home/user", command=command)
+        with mock.patch.object(session_manager, "TERMINAL_SHELL", "fish"):
+            argv = session_manager.shlex.split(session_manager.build_cmd(item))
+        self.assertEqual(argv[-1], "vim '/tmp/a b.txt'; exec fish")
+        self.assertEqual(argv[-2:], ["-c", argv[-1]])
+
+
+class FakeHyprland:
+    def __init__(self):
+        self.clients = []
+        self.commands = []
+        self.launched = []
+        self.counter = 0
+
+    def get_clients(self):
+        return copy.deepcopy(self.clients)
+
+    def dispatch(self, expr):
+        self.commands.append(expr)
+        if expr.startswith("hl.dsp.exec_cmd("):
+            cmd = json.loads(expr[len("hl.dsp.exec_cmd("):-1])
+            self.launched.append(cmd)
+            self.counter += 1
+            self.clients.append({
+                "address": f"0x{self.counter:x}",
+                "class": cmd,
+                "mapped": True,
+                "workspace": {"id": 1, "name": "1"},
+                "floating": False,
+                "at": [0, 0],
+                "size": [100, 100],
+            })
+            return True
+        address = re.search(r'window = "address:([^"]+)"', expr)
+        if not address:
+            return True
+        client = next((c for c in self.clients if c["address"] == address.group(1)), None)
+        if client is None:
+            return True
+        if "hl.dsp.window.move" in expr and "workspace =" in expr:
+            workspace = json.loads(re.search(r'workspace = ("(?:[^"\\]|\\.)*")', expr).group(1))
+            client["workspace"] = {
+                "id": int(workspace) if workspace.isdigit() else workspace,
+                "name": workspace,
+            }
+        elif "hl.dsp.window.float" in expr:
+            client["floating"] = 'action = "enable"' in expr
+        elif "hl.dsp.window.resize" in expr and "relative = false" in expr:
+            width, height = re.search(r"x = (\d+), y = (\d+)", expr).groups()
+            client["size"] = [int(width), int(height)]
+        return True
+
+
+class RestoreIntegrationTests(unittest.TestCase):
+    def test_restore_rebuilds_layout_in_bsp_order(self):
+        session = [
+            entry("a", 10, 10, 600, 1000, workspace=2),
+            entry("b", 610, 10, 400, 500, workspace=2),
+            entry("c", 610, 510, 400, 500, workspace=2),
+        ]
+        fake = FakeHyprland()
+        with tempfile.TemporaryDirectory() as directory:
+            session_file = Path(directory) / "session.json"
+            session_file.write_text(json.dumps(session), encoding="utf-8")
+            patches = [
+                mock.patch.object(session_manager, "SESSION_FILE", str(session_file)),
+                mock.patch.object(session_manager, "get_clients", fake.get_clients),
+                mock.patch.object(session_manager, "get_workspaces", return_value=[]),
+                mock.patch.object(session_manager, "get_monitors", return_value=[]),
+                mock.patch.object(session_manager, "dispatch", fake.dispatch),
+                mock.patch.object(session_manager, "RESTORE_TIMEOUT", 1),
+                mock.patch.object(session_manager, "SETTLE_SECONDS", 0),
+                mock.patch.object(session_manager, "REFRESH_SPECIAL", False),
+                mock.patch.object(session_manager, "RESTORE_LAYOUT", True),
+                mock.patch.object(session_manager, "SINGLE_INSTANCE", set()),
+                mock.patch.object(session_manager.time, "sleep", lambda _: None),
+                mock.patch.object(session_manager, "log", lambda _: None),
+            ]
+            for patch in patches:
+                patch.start()
+            try:
+                session_manager.restore_session()
+            finally:
+                for patch in reversed(patches):
+                    patch.stop()
+
+        self.assertEqual(fake.launched, ["a", "b", "c"])
+        self.assertIn('hl.dsp.layout("preselect r")', fake.commands)
+        self.assertIn('hl.dsp.layout("preselect d")', fake.commands)
+        self.assertIn('hl.dsp.layout("splitratio 1.200000 exact")', fake.commands)
+        self.assertIn('hl.dsp.layout("splitratio 1.000000 exact")', fake.commands)
+        self.assertEqual([c["workspace"]["id"] for c in fake.clients], [2, 2, 2])
+        self.assertEqual([c["size"] for c in fake.clients], [[600, 1000], [400, 500], [400, 500]])
+
+    def test_invalid_session_does_not_call_hyprland(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session_file = Path(directory) / "session.json"
+            session_file.write_text("not json", encoding="utf-8")
+            with mock.patch.object(session_manager, "SESSION_FILE", str(session_file)), \
+                    mock.patch.object(session_manager, "get_clients") as get_clients, \
+                    mock.patch.object(session_manager, "log", lambda _: None):
+                session_manager.restore_session()
+        get_clients.assert_not_called()
+
+    def test_session_without_window_class_does_not_call_hyprland(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session_file = Path(directory) / "session.json"
+            session_file.write_text('[{"workspace": 1}]', encoding="utf-8")
+            with mock.patch.object(session_manager, "SESSION_FILE", str(session_file)), \
+                    mock.patch.object(session_manager, "get_clients") as get_clients, \
+                    mock.patch.object(session_manager, "log", lambda _: None):
+                session_manager.restore_session()
+        get_clients.assert_not_called()
+
+
+class SaveTests(unittest.TestCase):
+    def test_save_keeps_geometry_layout_and_monitor_per_workspace(self):
+        clients = [
+            {
+                "address": "0xa",
+                "class": "a",
+                "mapped": True,
+                "workspace": {"id": 1, "name": "1"},
+                "monitor": 0,
+                "floating": False,
+                "at": [10, 20],
+                "size": [700, 500],
+            },
+            {
+                "address": "0xb",
+                "class": "b",
+                "mapped": True,
+                "workspace": {"id": 2, "name": "2"},
+                "monitor": 1,
+                "floating": False,
+                "at": [1920, 20],
+                "size": [600, 400],
+            },
+        ]
+        workspaces = [
+            {"id": 1, "name": "1", "tiledLayout": "dwindle"},
+            {"id": 2, "name": "2", "tiledLayout": "master"},
+        ]
+        monitors = [{"id": 0, "name": "eDP-1"}, {"id": 1, "name": "HDMI-A-1"}]
+        with tempfile.TemporaryDirectory() as directory:
+            session_file = Path(directory) / "session.json"
+            with mock.patch.object(session_manager, "SESSION_FILE", str(session_file)), \
+                    mock.patch.object(session_manager, "STATE_DIR", directory), \
+                    mock.patch.object(session_manager, "get_clients", return_value=clients), \
+                    mock.patch.object(session_manager, "get_workspaces", return_value=workspaces), \
+                    mock.patch.object(session_manager, "get_monitors", return_value=monitors), \
+                    mock.patch.object(session_manager, "build_desktop_index", return_value={}), \
+                    mock.patch.object(session_manager, "resolve_cmd", side_effect=lambda c, _: c["class"]), \
+                    mock.patch.object(session_manager, "log", lambda _: None):
+                session_manager.save_session()
+            saved = json.loads(session_file.read_text(encoding="utf-8"))
+
+        self.assertEqual(saved[0]["workspace"], 1)
+        self.assertEqual(saved[0]["layout"], "dwindle")
+        self.assertEqual(saved[0]["monitor"], "eDP-1")
+        self.assertEqual(saved[0]["at"], [10, 20])
+        self.assertEqual(saved[0]["size"], [700, 500])
+        self.assertEqual(saved[1]["workspace"], 2)
+        self.assertEqual(saved[1]["layout"], "master")
+        self.assertEqual(saved[1]["monitor"], "HDMI-A-1")
+
+
+if __name__ == "__main__":
+    unittest.main()

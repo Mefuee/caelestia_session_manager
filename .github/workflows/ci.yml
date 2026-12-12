@@ -21,6 +21,9 @@ jobs:
       - name: Python syntax check
         run: python3 -m py_compile src/session_manager.py
 
+      - name: Python unit tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
       - name: Validate config.example.json
         run: python3 -m json.tool config.example.json > /dev/null
 

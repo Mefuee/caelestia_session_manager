@@ -5,6 +5,7 @@
     session_manager.py save      — записать открытые окна в session.json
     session_manager.py restore   — восстановить сессию (обычно вызывает lua-хук)
 """
+import configparser
 import glob
 import json
 import os
@@ -42,13 +43,12 @@ def migrate_legacy_session():
     shutil.copy2(LEGACY_SESSION_FILE, SESSION_FILE)
 
 
-migrate_legacy_session()
-
 # Значения по умолчанию. Пользовательские значения из config.json
 # переопределяют их; отсутствующий конфиг не мешает запуску программы.
 DEFAULT_CONFIG = {
     "restore_timeout": 45,
-    "settle_seconds": 20,
+    "startup_delay": 1,
+    "settle_seconds": 2,
     "terminal_shell": os.path.basename(os.environ.get("SHELL") or "/bin/sh"),
     "launch_commands": {},
     "ignore_classes": ["", "xdg-desktop-portal-gtk", "xwaylandvideobridge"],
@@ -60,6 +60,8 @@ DEFAULT_CONFIG = {
         "Alacritty": "alacritty --working-directory {cwd} -e {shell}",
     },
     "refresh_special": True,
+    "restore_layout": True,
+    "restore_browser_sessions": True,
 }
 
 
@@ -94,13 +96,14 @@ def load_config():
     except (OSError, json.JSONDecodeError, ValueError) as e:
         print(f"Не удалось прочитать конфиг {CONFIG_FILE}: {e}. Использую настройки по умолчанию.", file=sys.stderr)
     # Числовые параметры могли прийти из JSON строками — приводим к норме.
-    for key in ("restore_timeout", "settle_seconds"):
+    for key in ("restore_timeout", "startup_delay", "settle_seconds"):
         config[key] = as_int(config[key], key, DEFAULT_CONFIG[key])
     return config
 
 
 CONFIG = load_config()
 RESTORE_TIMEOUT = CONFIG["restore_timeout"]
+STARTUP_DELAY = CONFIG["startup_delay"]
 SETTLE_SECONDS = CONFIG["settle_seconds"]
 TERMINAL_SHELL = CONFIG["terminal_shell"]
 LAUNCH_COMMANDS = CONFIG["launch_commands"]
@@ -108,6 +111,24 @@ IGNORE_CLASSES = set(CONFIG["ignore_classes"])
 SINGLE_INSTANCE = set(CONFIG["single_instance"])
 TERMINALS = CONFIG["terminals"]
 REFRESH_SPECIAL = CONFIG["refresh_special"]
+RESTORE_LAYOUT = CONFIG["restore_layout"]
+RESTORE_BROWSER_SESSIONS = CONFIG["restore_browser_sessions"]
+BROWSER_SESSION_ARGS = {
+    "chromium": "--restore-last-session",
+    "google-chrome": "--restore-last-session",
+    "brave": "--restore-last-session",
+    "vivaldi": "--restore-last-session",
+}
+FIREFOX_PROFILE_ROOTS = {
+    "firefox": ["~/.mozilla/firefox"],
+    "zen": [
+        "~/.zen",
+        "~/.var/app/app.zen_browser.zen/.zen",
+        "~/.var/app/io.github.zen_browser.zen/.zen",
+    ],
+}
+LAYOUT_SIZE_TOLERANCE = 6
+GAP_ROUNDING_BUFFER = 4
 
 
 def log(msg):
@@ -151,6 +172,14 @@ def get_monitors():
         return []
 
 
+def get_workspaces():
+    try:
+        return json.loads(subprocess.check_output(["hyprctl", "workspaces", "-j"]))
+    except Exception as e:
+        log(f"Ошибка получения списка рабочих столов: {e}")
+        return []
+
+
 def dispatch(expr):
     """expr — Lua-выражение диспетчера. hyprctl сам оборачивает его в
     `return hl.dispatch(<expr>)`, поэтому внешний hl.dispatch(...) писать не нужно."""
@@ -174,11 +203,28 @@ def set_floating(addr, state):
     return dispatch(f'hl.dsp.window.float({{ action = "{action}", window = "address:{addr}" }})')
 
 
+def resize_window(addr, size, relative=False):
+    w, h = size
+    relative = "true" if relative else "false"
+    return dispatch(
+        f'hl.dsp.window.resize({{ x = {w}, y = {h}, relative = {relative}, window = "address:{addr}" }})'
+    )
+
+
 def set_geometry(addr, at, size):
     x, y = at
-    w, h = size
-    dispatch(f'hl.dsp.window.resize({{ x = {w}, y = {h}, relative = false, window = "address:{addr}" }})')
+    resize_window(addr, size)
     dispatch(f'hl.dsp.window.move({{ x = {x}, y = {y}, relative = false, window = "address:{addr}" }})')
+
+
+def layout_message(message):
+    return dispatch(f"hl.dsp.layout({json.dumps(message)})")
+
+
+def move_workspace_to_monitor(ws, monitor):
+    return dispatch(
+        f"hl.dsp.workspace.move({{ workspace = {json.dumps(str(ws))}, monitor = {json.dumps(monitor)} }})"
+    )
 
 
 def toggle_special(short_name):
@@ -198,6 +244,215 @@ def workspace_target(c):
     if name.startswith("special"):
         return name
     return ws.get("id", 1)
+
+
+# ───────────────────────── Раскладка dwindle ─────────────────────────
+# Алгоритм восстановления BSP адаптирован из hypr-persist (BSD-3-Clause),
+# см. LICENSE-hypr-persist.
+
+
+def item_rect(item):
+    at, size = item.get("at"), item.get("size")
+    if not isinstance(at, (list, tuple)) or not isinstance(size, (list, tuple)):
+        return None
+    if len(at) != 2 or len(size) != 2:
+        return None
+    try:
+        x, y = (int(v) for v in at)
+        w, h = (int(v) for v in size)
+    except (TypeError, ValueError):
+        return None
+    return (x, y, w, h) if w > 0 and h > 0 else None
+
+
+def ranges_overlap(a_start, a_end, b_start, b_end):
+    return a_start < b_end and b_start < a_end
+
+
+def infer_gap(rects):
+    gaps = []
+    for _, ax, ay, aw, ah in rects:
+        for _, bx, by, bw, bh in rects:
+            horizontal_gap = bx - (ax + aw)
+            if horizontal_gap > 0 and ranges_overlap(ay, ay + ah, by, by + bh):
+                gaps.append(horizontal_gap)
+            vertical_gap = by - (ay + ah)
+            if vertical_gap > 0 and ranges_overlap(ax, ax + aw, bx, bx + bw):
+                gaps.append(vertical_gap)
+    return min(gaps, default=0)
+
+
+def bounding_rect(rects):
+    min_x = min(r[1] for r in rects)
+    min_y = min(r[2] for r in rects)
+    max_x = max(r[1] + r[3] for r in rects)
+    max_y = max(r[2] + r[4] for r in rects)
+    return min_x, min_y, max_x - min_x, max_y - min_y
+
+
+def split_candidates(rects, horizontal, tolerance):
+    edges = set()
+    for _, x, y, w, h in rects:
+        edges.update((x, x + w) if horizontal else (y, y + h))
+    ordered = sorted(edges)
+    candidates = set(ordered)
+    for first, second in zip(ordered, ordered[1:]):
+        gap = second - first
+        if 0 < gap <= tolerance:
+            candidates.add(first + gap // 2)
+    return sorted(candidates)
+
+
+def split_bounds(bounds, horizontal, split_at):
+    x, y, w, h = bounds
+    if horizontal:
+        return (x, y, split_at - x, h), (split_at, y, x + w - split_at, h)
+    return (x, y, w, split_at - y), (x, split_at, w, y + h - split_at)
+
+
+def infer_bsp(rects, bounds, tolerance):
+    if len(rects) == 1:
+        return {"index": rects[0][0]}
+    for horizontal in (True, False):
+        for split_at in split_candidates(rects, horizontal, tolerance):
+            x, y, w, h = bounds
+            axis_start, axis_end = (x, x + w) if horizontal else (y, y + h)
+            if split_at <= axis_start or split_at >= axis_end:
+                continue
+            first, second = [], []
+            for rect in rects:
+                _, rx, ry, rw, rh = rect
+                start, end = (rx, rx + rw) if horizontal else (ry, ry + rh)
+                if end <= split_at + tolerance:
+                    first.append(rect)
+                elif start >= split_at - tolerance:
+                    second.append(rect)
+                else:
+                    break
+            else:
+                if not first or not second:
+                    continue
+                first_bounds, second_bounds = split_bounds(bounds, horizontal, split_at)
+                first_node = infer_bsp(first, first_bounds, tolerance)
+                second_node = infer_bsp(second, second_bounds, tolerance)
+                if first_node and second_node:
+                    total = w if horizontal else h
+                    first_size = first_bounds[2] if horizontal else first_bounds[3]
+                    return {
+                        "horizontal": horizontal,
+                        "ratio": first_size / total,
+                        "first": first_node,
+                        "second": second_node,
+                    }
+    return None
+
+
+def first_leaf(node):
+    while "index" not in node:
+        node = node["first"]
+    return node["index"]
+
+
+def append_bsp_steps(node, steps, anchor=None, direction=None):
+    if "index" in node:
+        steps.append({"index": node["index"], "anchor": anchor, "direction": direction})
+        return
+    first = first_leaf(node["first"])
+    second = first_leaf(node["second"])
+    direction = "r" if node["horizontal"] else "d"
+    steps.append({"index": first, "anchor": anchor, "direction": direction})
+    steps.append({"index": second, "anchor": first, "direction": direction})
+    append_remaining_bsp_steps(node["first"], steps)
+    append_remaining_bsp_steps(node["second"], steps)
+
+
+def append_remaining_bsp_steps(node, steps):
+    if "index" in node:
+        return
+    first = first_leaf(node["first"])
+    second = first_leaf(node["second"])
+    direction = "r" if node["horizontal"] else "d"
+    steps.append({"index": second, "anchor": first, "direction": direction})
+    append_remaining_bsp_steps(node["first"], steps)
+    append_remaining_bsp_steps(node["second"], steps)
+
+
+def collect_ratio_steps(node, ratio_steps, pixel_steps):
+    if "index" in node:
+        return
+    first, second = node["first"], node["second"]
+    if "index" in first:
+        ratio_steps.append({"index": first["index"], "ratio": node["ratio"]})
+    elif "index" in second:
+        ratio_steps.append({"index": second["index"], "ratio": node["ratio"]})
+    else:
+        pixel_steps.append({
+            "horizontal": node["horizontal"],
+            "ratio": node["ratio"],
+            "first": first_leaf(first),
+            "second": first_leaf(second),
+        })
+    collect_ratio_steps(first, ratio_steps, pixel_steps)
+    collect_ratio_steps(second, ratio_steps, pixel_steps)
+
+
+def build_dwindle_plan(items):
+    indexed = []
+    for index, item in items:
+        rect = item_rect(item)
+        if rect is None:
+            return None
+        indexed.append((index, *rect))
+    if not indexed:
+        return None
+    tolerance = infer_gap(indexed) + GAP_ROUNDING_BUFFER
+    tree = infer_bsp(indexed, bounding_rect(indexed), tolerance)
+    if tree is None:
+        return None
+    steps, ratio_steps, pixel_steps = [], [], []
+    append_bsp_steps(tree, steps)
+    collect_ratio_steps(tree, ratio_steps, pixel_steps)
+    return {"steps": steps, "ratios": ratio_steps, "pixel_ratios": pixel_steps}
+
+
+def workspace_sort_key(value):
+    value = str(value)
+    return (0, int(value)) if value.isdigit() else (1, value)
+
+
+def build_restore_plan(session):
+    layouts = {}
+    for ws in get_workspaces():
+        layouts[str(ws.get("name", ws.get("id", "")))] = ws.get("tiledLayout")
+        layouts[str(ws.get("id", ""))] = ws.get("tiledLayout")
+
+    grouped = {}
+    for index, item in enumerate(session):
+        grouped.setdefault(str(item.get("workspace", 1)), []).append((index, item))
+
+    ordered, planned = [], set()
+    plans = {}
+    for workspace in sorted(grouped, key=workspace_sort_key):
+        tiled = [(i, item) for i, item in grouped[workspace] if not item.get("floating")]
+        layout = (tiled[0][1].get("layout") or layouts.get(workspace)) if tiled else None
+        plan = None
+        if RESTORE_LAYOUT and layout == "dwindle" and not workspace.startswith("special"):
+            plan = build_dwindle_plan(tiled)
+        if plan:
+            plans[workspace] = plan
+            for step in plan["steps"]:
+                ordered.append((step["index"], step))
+                planned.add(step["index"])
+
+    def fallback_key(pair):
+        index, item = pair
+        at = item.get("at") or [0, 0]
+        return workspace_sort_key(item.get("workspace", 1)), bool(item.get("floating")), at[0], at[1], index
+
+    for index, item in sorted(enumerate(session), key=fallback_key):
+        if index not in planned:
+            ordered.append((index, None))
+    return ordered, plans
 
 
 # ───────────────── Автоопределение команды запуска ─────────────────
@@ -277,23 +532,160 @@ def resolve_cmd(c, index):
     return cmdline_of(pid) if pid else None
 
 
-def get_cwd(pid):
-    """Пытаемся получить рабочую директорию шелла внутри терминала."""
+def firefox_profiles(root):
+    profiles_file = os.path.join(root, "profiles.ini")
+    parser = configparser.ConfigParser()
     try:
-        child = subprocess.check_output(
-            ["pgrep", "-P", str(pid)], text=True
-        ).strip().split("\n")[0]
-        return subprocess.check_output(
-            ["readlink", "-f", f"/proc/{child}/cwd"], text=True
-        ).strip()
-    except Exception:
-        return None
+        parser.read(profiles_file, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return []
+    profiles = []
+    for section in parser.sections():
+        if not section.startswith("Profile"):
+            continue
+        path = parser.get(section, "Path", fallback=None)
+        if not path:
+            continue
+        if parser.get(section, "IsRelative", fallback="1") == "1":
+            path = os.path.join(root, path)
+        profiles.append(path)
+    return profiles
+
+
+def ensure_firefox_session_restore(root):
+    preferences = (
+        ("browser.startup.page", "3"),
+        ("browser.sessionstore.resume_from_crash", "true"),
+    )
+    for profile in firefox_profiles(root):
+        user_js = os.path.join(profile, "user.js")
+        try:
+            with open(user_js, encoding="utf-8") as f:
+                content = f.read()
+        except FileNotFoundError:
+            content = ""
+        except OSError as e:
+            log(f"Не удалось прочитать {user_js}: {e}")
+            continue
+
+        lines = content.splitlines()
+        for name, value in preferences:
+            pattern = re.compile(rf'^\s*user_pref\(\s*"{re.escape(name)}"\s*,.*\);\s*$')
+            replacement = f'user_pref("{name}", {value});'
+            for index, line in enumerate(lines):
+                if pattern.match(line):
+                    lines[index] = replacement
+                    break
+            else:
+                lines.append(replacement)
+        updated = "\n".join(lines).rstrip() + "\n"
+        if updated == content:
+            continue
+        try:
+            tmp = user_js + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(updated)
+            os.replace(tmp, user_js)
+            log(f"Автовосстановление вкладок включено: {profile}")
+        except OSError as e:
+            log(f"Не удалось обновить {user_js}: {e}")
+
+
+def configure_browser_sessions(session):
+    if not RESTORE_BROWSER_SESSIONS:
+        return
+    classes = {item.get("class") for item in session}
+    for cls in classes:
+        for root in FIREFOX_PROFILE_ROOTS.get(cls, []):
+            root = os.path.expanduser(root)
+            if os.path.isfile(os.path.join(root, "profiles.ini")):
+                ensure_firefox_session_restore(root)
+
+
+def read_process_table():
+    processes = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return processes
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", encoding="utf-8", errors="ignore") as f:
+                raw = f.read()
+            end = raw.rfind(")")
+            fields = raw[end + 2:].split()
+            pid = int(name)
+            processes[pid] = {
+                "pid": pid,
+                "comm": raw[raw.find("(") + 1:end],
+                "ppid": int(fields[1]),
+                "pgrp": int(fields[2]),
+                "tpgid": int(fields[5]),
+            }
+        except (OSError, ValueError, IndexError):
+            continue
+    return processes
+
+
+def get_terminal_state(terminal_pid):
+    processes = read_process_table()
+    children = {}
+    for process in processes.values():
+        children.setdefault(process["ppid"], []).append(process)
+
+    descendants = {}
+    queue = [(terminal_pid, 0)]
+    while queue:
+        pid, depth = queue.pop(0)
+        for child in children.get(pid, []):
+            if child["pid"] in descendants:
+                continue
+            child["depth"] = depth + 1
+            descendants[child["pid"]] = child
+            queue.append((child["pid"], depth + 1))
+
+    shell_names = {"sh", "bash", "dash", "zsh", "fish", "csh", "tcsh", "nu", os.path.basename(TERMINAL_SHELL)}
+    shells = [p for p in descendants.values() if p["comm"] in shell_names]
+    if not shells:
+        return None, None
+    shell = min(shells, key=lambda p: (p["depth"], p["pid"]))
+    try:
+        cwd = os.readlink(f"/proc/{shell['pid']}/cwd")
+    except OSError:
+        cwd = None
+
+    foreground = shell["tpgid"]
+    if foreground > 0 and foreground != shell["pgrp"]:
+        group = [
+            p for p in descendants.values()
+            if p["pgrp"] == foreground and p["comm"] not in shell_names
+        ]
+    else:
+        group = [p for p in descendants.values() if p["comm"] not in shell_names]
+    if not group:
+        return cwd, None
+    process = next(
+        (p for p in group if p["pid"] == foreground),
+        max(group, key=lambda p: (p["depth"], p["pid"])),
+    )
+    return cwd, cmdline_of(process["pid"])
+
+
+def get_cwd(pid):
+    return get_terminal_state(pid)[0]
 
 
 # ───────────────────────── Сохранение ─────────────────────────
 
 def save_session():
     index = build_desktop_index()
+    monitors = {m.get("id"): m.get("name") for m in get_monitors()}
+    layouts = {}
+    for ws in get_workspaces():
+        layouts[str(ws.get("name", ws.get("id", "")))] = ws.get("tiledLayout")
+        layouts[str(ws.get("id", ""))] = ws.get("tiledLayout")
     session = []
     for c in get_clients():
         cls = c.get("class", "")
@@ -303,16 +695,22 @@ def save_session():
         if not cmd and cls not in TERMINALS:
             log(f"Не удалось определить команду запуска для {cls}, пропускаю")
             continue
+        workspace = c.get("workspace", {})
+        workspace_key = str(workspace.get("name", workspace.get("id", "")))
         entry = {
             "class": cls,
             "cmd": cmd,
             "workspace": workspace_target(c),
+            "monitor": monitors.get(c.get("monitor")),
+            "layout": layouts.get(workspace_key) or layouts.get(str(workspace.get("id", ""))),
             "floating": bool(c.get("floating")),
             "at": c.get("at"),
             "size": c.get("size"),
         }
         if cls in TERMINALS and c.get("pid"):
-            entry["cwd"] = get_cwd(c["pid"])
+            entry["cwd"], command = get_terminal_state(c["pid"])
+            if command:
+                entry["command"] = command
         session.append(entry)
 
     if not session:
@@ -324,6 +722,7 @@ def save_session():
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(session, f, ensure_ascii=False, indent=1)
     os.replace(tmp, SESSION_FILE)
+    configure_browser_sessions(session)
     log(f"Сессия сохранена. Окон: {len(session)}: {[s['class'] for s in session]}")
 
 
@@ -333,9 +732,19 @@ def build_cmd(item):
     cls = item["class"]
     if cls in TERMINALS:
         cwd = item.get("cwd") or os.path.expanduser("~")
-        return TERMINALS[cls].format(cwd=shlex.quote(cwd), shell=TERMINAL_SHELL)
+        shell = TERMINAL_SHELL
+        if item.get("command"):
+            script = f"{item['command']}; exec {shlex.quote(TERMINAL_SHELL)}"
+            shell = shlex.join([TERMINAL_SHELL, "-c", script])
+        return TERMINALS[cls].format(cwd=shlex.quote(cwd), shell=shell)
     cmd = LAUNCH_COMMANDS.get(cls) or item.get("cmd")
-    return re.sub(r"\s+--$", "", cmd) if cmd else None
+    if not cmd:
+        return None
+    cmd = re.sub(r"\s+--$", "", cmd)
+    browser_arg = BROWSER_SESSION_ARGS.get(cls) if RESTORE_BROWSER_SESSIONS else None
+    if browser_arg and browser_arg not in cmd and "--private-window" not in cmd:
+        cmd = f"{cmd} {browser_arg}"
+    return cmd
 
 
 def place_window(c, item):
@@ -359,7 +768,7 @@ def place_window(c, item):
 
 def verify_placement(placed):
     """Перечитываем окна и повторяем перенос, если окно оказалось не там."""
-    time.sleep(1)
+    time.sleep(0.2)
     clients = {c["address"]: c for c in get_clients()}
     bad = 0
     for addr, item in placed:
@@ -401,109 +810,258 @@ def refresh_special_workspaces(placed):
         toggle_special(short)
 
 
+def place_tiled_window(c, item, anchor_addr=None, direction=None):
+    addr = c["address"]
+    target = item.get("workspace", 1)
+    if str(workspace_target(c)) != str(target):
+        move_to_workspace(addr, target)
+
+    if anchor_addr:
+        if not c.get("floating"):
+            set_floating(addr, True)
+        focus_window(anchor_addr)
+        layout_message(f"preselect {direction}")
+        set_floating(addr, False)
+    else:
+        if c.get("floating"):
+            set_floating(addr, False)
+        focus_window(addr)
+    log(f"  {item['class']} → {target}, tiled")
+
+
+def restore_window_item(item, c, step, addresses):
+    if step:
+        anchor_addr = addresses.get(step["anchor"]) if step["anchor"] is not None else None
+        place_tiled_window(c, item, anchor_addr, step["direction"])
+    else:
+        place_window(c, item)
+
+
+def take_existing_window(item, existing):
+    candidates = existing.get(item["class"], [])
+    if not candidates:
+        return None
+    rect = item_rect(item)
+
+    def distance(c):
+        if rect is None:
+            return 0
+        x, y, _, _ = rect
+        cx, cy = c.get("at") or [x, y]
+        return (cx - x) ** 2 + (cy - y) ** 2
+
+    best = min(candidates, key=distance)
+    candidates.remove(best)
+    return best
+
+
+def launch_and_wait(item, known):
+    cls = item["class"]
+    cmd = build_cmd(item)
+    if not cmd:
+        log(f"Нет команды запуска для {cls}")
+        return None
+    log(f"Запуск {cmd}...")
+    if not dispatch(f"hl.dsp.exec_cmd({json.dumps(cmd)})"):
+        return None
+
+    deadline = time.monotonic() + RESTORE_TIMEOUT
+    while time.monotonic() < deadline:
+        for c in get_clients():
+            addr = c.get("address")
+            if c.get("class") == cls and addr not in known and c.get("mapped", True):
+                known.add(addr)
+                return c
+        time.sleep(0.05)
+    log(f"Не дождался окна {cls} за {RESTORE_TIMEOUT} с")
+    return None
+
+
+def bind_saved_monitors(session):
+    available = {m.get("name") for m in get_monitors()}
+    bound = set()
+    for item in session:
+        workspace = item.get("workspace", 1)
+        monitor = item.get("monitor")
+        key = (str(workspace), monitor)
+        if not monitor or key in bound or str(workspace).startswith("special"):
+            continue
+        bound.add(key)
+        if monitor in available:
+            move_workspace_to_monitor(workspace, monitor)
+        else:
+            log(f"Монитор {monitor} не подключен; рабочий стол {workspace} остаётся на текущем мониторе")
+
+
+def settle_and_recover(session, steps, addresses, known):
+    settle_deadline = time.monotonic() + SETTLE_SECONDS
+    missing_since = {}
+    while addresses:
+        now = time.monotonic()
+        clients = get_clients()
+        alive = {c.get("address") for c in clients}
+        missing = [index for index, addr in addresses.items() if addr not in alive]
+        for index in missing:
+            item = session[index]
+            replacement = next((
+                c for c in clients
+                if c.get("class") == item["class"] and c.get("address") not in known and c.get("mapped", True)
+            ), None)
+            if replacement:
+                addr = replacement["address"]
+                known.add(addr)
+                addresses[index] = addr
+                restore_window_item(item, replacement, steps.get(index), addresses)
+                missing_since.pop(index, None)
+                settle_deadline = now + SETTLE_SECONDS
+                log(f"  окно {item['class']} заменено после закрытия заставки")
+                continue
+            missing_since.setdefault(index, now)
+            if now - missing_since[index] >= RESTORE_TIMEOUT:
+                log(f"  окно {item['class']} закрылось и не появилось снова")
+                del addresses[index]
+                missing_since.pop(index, None)
+        if not any(addr not in alive for addr in addresses.values()) and now >= settle_deadline:
+            return
+        time.sleep(0.1)
+
+
+def correct_internal_ratios(plan, addresses):
+    steps = plan["pixel_ratios"]
+    if not steps:
+        return
+    last_delta = {}
+    for _ in range(len(steps) + 2):
+        clients = {c.get("address"): c for c in get_clients()}
+        dispatched = False
+        out_of_tolerance = False
+        for step in steps:
+            first_addr = addresses.get(step["first"])
+            second_addr = addresses.get(step["second"])
+            first = clients.get(first_addr)
+            second = clients.get(second_addr)
+            if not first or not second:
+                continue
+            axis = 0 if step["horizontal"] else 1
+            first_extent = first["size"][axis]
+            second_extent = second["size"][axis]
+            target = round(step["ratio"] * (first_extent + second_extent))
+            delta = target - first_extent
+            if abs(delta) <= LAYOUT_SIZE_TOLERANCE:
+                continue
+            out_of_tolerance = True
+            key = (step["first"], step["second"])
+            if last_delta.get(key) == delta:
+                continue
+            last_delta[key] = delta
+            resize = (delta, 0) if step["horizontal"] else (0, delta)
+            resize_window(first_addr, resize, relative=True)
+            dispatched = True
+            break
+        if not out_of_tolerance or not dispatched:
+            return
+        time.sleep(0.06)
+
+
+def converge_tiled_sizes(session, plan, addresses):
+    indices = sorted(step["index"] for step in plan["steps"])
+    best_seen = {}
+    for _ in range(len(indices) + 2):
+        clients = {c.get("address"): c for c in get_clients()}
+        dispatched = False
+        out_of_tolerance = False
+        for index in indices:
+            addr = addresses.get(index)
+            c = clients.get(addr)
+            rect = item_rect(session[index])
+            if not c or rect is None:
+                continue
+            _, _, saved_w, saved_h = rect
+            dw = saved_w - c["size"][0]
+            dh = saved_h - c["size"][1]
+            if abs(dw) <= LAYOUT_SIZE_TOLERANCE and abs(dh) <= LAYOUT_SIZE_TOLERANCE:
+                continue
+            out_of_tolerance = True
+            magnitude = abs(dw) + abs(dh)
+            if best_seen.get(index, sys.maxsize) <= magnitude:
+                continue
+            best_seen[index] = magnitude
+            resize_window(addr, (saved_w, saved_h))
+            dispatched = True
+            break
+        if not out_of_tolerance or not dispatched:
+            return
+        time.sleep(0.06)
+
+
+def apply_layout_ratios(session, plans, addresses):
+    for workspace in sorted(plans, key=workspace_sort_key):
+        plan = plans[workspace]
+        if any(step["index"] not in addresses for step in plan["steps"]):
+            log(f"Рабочий стол {workspace}: не все окна восстановлены, пропорции не изменяю")
+            continue
+        for step in plan["ratios"]:
+            addr = addresses[step["index"]]
+            focus_window(addr)
+            layout_message(f"splitratio {step['ratio'] * 2:.6f} exact")
+        correct_internal_ratios(plan, addresses)
+        converge_tiled_sizes(session, plan, addresses)
+
+
 def restore_session():
     if not os.path.exists(SESSION_FILE):
         log("Файл сессии не найден.")
         return
-    with open(SESSION_FILE, "r") as f:
-        session = json.load(f)
+    try:
+        with open(SESSION_FILE, "r", encoding="utf-8") as f:
+            session = json.load(f)
+        if not isinstance(session, list) or not all(isinstance(item, dict) for item in session):
+            raise ValueError("корневой элемент сессии должен быть массивом окон")
+        if any(not isinstance(item.get("class"), str) or not item["class"] for item in session):
+            raise ValueError("у каждого окна должен быть непустой строковый class")
+    except (OSError, json.JSONDecodeError, ValueError) as e:
+        log(f"Не удалось прочитать сессию: {e}")
+        return
     log(f"Восстановление сессии. Окон: {len(session)}")
 
-    time.sleep(3)
+    time.sleep(STARTUP_DELAY)
+    ordered, plans = build_restore_plan(session)
+    bind_saved_monitors(session)
 
-    # Окна, которые уже открыты, не трогаем
     clients = get_clients()
-    known = {c["address"] for c in clients}
-    opened = {}
+    known = {c.get("address") for c in clients}
+    existing = {}
     for c in clients:
-        opened[c.get("class")] = opened.get(c.get("class"), 0) + 1
+        if c.get("mapped", True):
+            existing.setdefault(c.get("class"), []).append(c)
 
-    # Тайловые окна запускаем в порядке стол -> позиция (x, y), чтобы раскладка
-    # получалась как можно ближе к исходной
-    def sort_key(i):
-        at = i.get("at") or [0, 0]
-        return (str(i.get("workspace", 1)), bool(i.get("floating")), at[0], at[1])
-
-    groups = {}
-    for item in sorted(session, key=sort_key):
-        groups.setdefault(item["class"], []).append(item)
-
-    # Шаг 1: запускаем всё сразу
-    pending = {}
-    for cls, items in groups.items():
-        already = opened.get(cls, 0)
-        if cls in SINGLE_INSTANCE:
-            if already:
-                log(f"{cls} уже открыт")
+    addresses = {}
+    steps = {}
+    launched_single = set()
+    for index, step in ordered:
+        item = session[index]
+        cls = item["class"]
+        steps[index] = step
+        c = take_existing_window(item, existing)
+        if c is None:
+            if cls in SINGLE_INSTANCE and cls in launched_single:
+                log(f"{cls}: дополнительные окна не запускаются в режиме single-instance")
                 continue
-            # Одна команда → одно окно: ждём ровно одно окно этого класса.
-            to_launch = [items[0]]
-        else:
-            to_launch = items[already:]
-            if already:
-                log(f"{cls}: уже открыто окон: {already}")
-
-        # Запускаем по одному; неудавшиеся элементы выкидываем точечно,
-        # не сбрасывая уже запущенные окна и не прерывая цикл.
-        launched = []
-        for item in to_launch:
-            cmd = build_cmd(item)
-            if not cmd:
-                log(f"Нет команды запуска для {cls}")
-                continue
-            log(f"Запуск {cmd}...")
-            # Вместо Popen — просим Hyprland запустить приложение.
-            # Так оно получит ровно то же окружение, что и при нажатии хоткея.
-            safe_cmd = json.dumps(cmd)
-            dispatch(f'hl.dsp.exec_cmd({safe_cmd})')
-            launched.append(item)
-
-        # В очередь ожидания идут только те, что реально запущены.
-        if launched:
-            pending[cls] = launched
-            
-    # Шаг 2: ждём появления НОВЫХ окон и расставляем их.
-    # Некоторые приложения (например pgAdmin) сначала показывают заставку того же
-    # класса, а настоящее окно открывают позже. Если назначенное окно исчезло,
-    # его место возвращается в очередь, и мы ждём следующее окно этого класса.
-    assigned = {}  # address -> (item, время назначения)
-    deadline = time.time() + RESTORE_TIMEOUT
-    while time.time() < deadline:
-        time.sleep(0.5)
-        clients = get_clients()
-        if not clients:
+            c = launch_and_wait(item, known)
+            if cls in SINGLE_INSTANCE:
+                launched_single.add(cls)
+        if c is None:
             continue
-        alive = {c.get("address") for c in clients}
-        now = time.time()
+        addresses[index] = c["address"]
+        restore_window_item(item, c, step, addresses)
 
-        for addr in list(assigned):
-            if addr not in alive:
-                item, _ = assigned.pop(addr)
-                pending.setdefault(item["class"], []).insert(0, item)
-                log(f"  окно {item['class']} закрылось (заставка?) — жду следующее")
+    settle_and_recover(session, steps, addresses, known)
+    apply_layout_ratios(session, plans, addresses)
 
-        for c in clients:
-            addr, cls = c.get("address"), c.get("class")
-            if addr in known or not c.get("mapped", True) or not pending.get(cls):
-                continue
-            known.add(addr)
-            item = pending[cls].pop(0)
-            place_window(c, item)
-            assigned[addr] = (item, now)
-
-        if not any(pending.values()) and all(now - t >= SETTLE_SECONDS for _, t in assigned.values()):
-            break
-
-    placed = [(addr, item) for addr, (item, _) in assigned.items()]
-    left = {k: len(v) for k, v in pending.items() if v}
-    if left:
-        log(f"Не дождался окон: {left}")
-
-    # Шаг 3: проверка и «встряхивание» special workspace
+    placed = [(addr, session[index]) for index, addr in addresses.items()]
     verify_placement(placed)
     if REFRESH_SPECIAL:
         refresh_special_workspaces(placed)
-
     log("Восстановление завершено.")
 
 
@@ -512,9 +1070,11 @@ if __name__ == "__main__":
     if arg in ("-h", "--help"):
         print(__doc__.strip())
     elif arg == "save":
+        migrate_legacy_session()
         trim_log()
         save_session()
     elif arg == "restore":
+        migrate_legacy_session()
         trim_log()
         restore_session()
     else:

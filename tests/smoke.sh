@@ -20,11 +20,22 @@ export XDG_DATA_HOME="$TEST_HOME/.local/share"
 export XDG_STATE_HOME="$TEST_HOME/.local/state"
 export XDG_CACHE_HOME="$TEST_HOME/.cache"
 
+# Never let installer/uninstaller tests reach the real user service manager.
+MOCK_BIN="$TEST_HOME/bin"
+mkdir -p -- "$MOCK_BIN"
+cat > "$MOCK_BIN/systemctl" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$MOCK_BIN/systemctl"
+export PATH="$MOCK_BIN:$PATH"
+
 SCRIPT="$TEST_HOME/.local/share/hyprland-session-manager/src/session_manager.py"
 LUA="$TEST_HOME/.local/share/hyprland-session-manager/config/session-manager.lua"
 CONFIG="$TEST_HOME/.config/hyprland-session-manager/config.json"
 SERVICE_UNIT="$TEST_HOME/.config/systemd/user/hyprland-session-save.service"
 TIMER_UNIT="$TEST_HOME/.config/systemd/user/hyprland-session-save.timer"
+EXIT_UNIT="$TEST_HOME/.config/systemd/user/hyprland-session-save-on-exit.service"
 HOOK="$TEST_HOME/.config/caelestia/hypr-user.lua"
 LOADER='dofile(os.getenv("HOME")'
 
@@ -34,11 +45,14 @@ step "fresh install"
  "$REPO_DIR/install.sh"
 [ -x "$SCRIPT" ]
 [ -f "$LUA" ]
+[ -f "$TEST_HOME/.local/share/hyprland-session-manager/LICENSE-hypr-persist" ]
 [ -f "$CONFIG" ]
 [ -f "$SERVICE_UNIT" ]
 [ -f "$TIMER_UNIT" ]
+[ -f "$EXIT_UNIT" ]
 [ -f "$HOOK" ]
 grep -qF "$LOADER" "$HOOK"
+grep -qF 'hl.on("hyprland.shutdown"' "$LUA"
 echo "layout ok"
 
 step "uninstall (--purge) after a clean install"
@@ -49,6 +63,7 @@ step "uninstall (--purge) after a clean install"
 [ ! -e "$TEST_HOME/.cache/hyprland-session-manager" ]         # ← new
 [ ! -e "$SERVICE_UNIT" ]
 [ ! -e "$TIMER_UNIT" ]
+[ ! -e "$EXIT_UNIT" ]
 [ ! -e "$HOOK" ]   # created by the installer -> removed with it
 echo "everything removed"
 
