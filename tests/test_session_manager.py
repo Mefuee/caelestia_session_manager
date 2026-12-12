@@ -111,6 +111,34 @@ class RestorePlanTests(unittest.TestCase):
         self.assertIn("1", plans)
 
 
+class PlacementTests(unittest.TestCase):
+    def test_first_tile_does_not_steal_focus(self):
+        client = {
+            "address": "0xa",
+            "workspace": {"id": 1, "name": "1"},
+            "floating": False,
+        }
+        with mock.patch.object(session_manager, "dispatch") as dispatch, \
+                mock.patch.object(session_manager, "log", lambda _: None):
+            session_manager.place_tiled_window(client, entry("a", 0, 0, 100, 100))
+        dispatch.assert_not_called()
+
+    def test_anchored_tile_uses_preselect(self):
+        client = {
+            "address": "0xb",
+            "workspace": {"id": 1, "name": "1"},
+            "floating": False,
+        }
+        with mock.patch.object(session_manager, "dispatch", return_value=True) as dispatch, \
+                mock.patch.object(session_manager, "log", lambda _: None):
+            session_manager.place_tiled_window(
+                client, entry("b", 100, 0, 100, 100), "0xa", "r",
+            )
+        expressions = [call.args[0] for call in dispatch.call_args_list]
+        self.assertIn('hl.dsp.focus({ window = "address:0xa" })', expressions)
+        self.assertIn('hl.dsp.layout("preselect r")', expressions)
+
+
 class BrowserTests(unittest.TestCase):
     def test_firefox_preferences_enable_restore_without_touching_other_settings(self):
         with tempfile.TemporaryDirectory() as root:
@@ -264,6 +292,7 @@ class RestoreIntegrationTests(unittest.TestCase):
                 mock.patch.object(session_manager, "get_clients", fake.get_clients),
                 mock.patch.object(session_manager, "get_workspaces", return_value=[]),
                 mock.patch.object(session_manager, "get_monitors", return_value=[]),
+                mock.patch.object(session_manager, "get_active_workspace", side_effect=[{"id": 1}, {"id": 2}]),
                 mock.patch.object(session_manager, "dispatch", fake.dispatch),
                 mock.patch.object(session_manager, "RESTORE_TIMEOUT", 1),
                 mock.patch.object(session_manager, "SETTLE_SECONDS", 0),
@@ -286,6 +315,7 @@ class RestoreIntegrationTests(unittest.TestCase):
         self.assertIn('hl.dsp.layout("preselect d")', fake.commands)
         self.assertIn('hl.dsp.layout("splitratio 1.200000 exact")', fake.commands)
         self.assertIn('hl.dsp.layout("splitratio 1.000000 exact")', fake.commands)
+        self.assertEqual(fake.commands[-1], 'hl.dsp.focus({ workspace = "1" })')
         self.assertEqual([c["workspace"]["id"] for c in fake.clients], [2, 2, 2])
         self.assertEqual([c["size"] for c in fake.clients], [[600, 1000], [400, 500], [400, 500]])
 

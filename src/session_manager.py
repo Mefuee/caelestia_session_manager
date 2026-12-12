@@ -180,6 +180,18 @@ def get_workspaces():
         return []
 
 
+def get_active_workspace():
+    try:
+        return json.loads(subprocess.check_output(["hyprctl", "activeworkspace", "-j"]))
+    except Exception as e:
+        log(f"Ошибка получения активного рабочего стола: {e}")
+        return {}
+
+
+def focus_workspace(workspace):
+    return dispatch(f"hl.dsp.focus({{ workspace = {json.dumps(str(workspace))} }})")
+
+
 def dispatch(expr):
     """expr — Lua-выражение диспетчера. hyprctl сам оборачивает его в
     `return hl.dispatch(<expr>)`, поэтому внешний hl.dispatch(...) писать не нужно."""
@@ -822,10 +834,8 @@ def place_tiled_window(c, item, anchor_addr=None, direction=None):
         focus_window(anchor_addr)
         layout_message(f"preselect {direction}")
         set_floating(addr, False)
-    else:
-        if c.get("floating"):
-            set_floating(addr, False)
-        focus_window(addr)
+    elif c.get("floating"):
+        set_floating(addr, False)
     log(f"  {item['class']} → {target}, tiled")
 
 
@@ -1025,6 +1035,7 @@ def restore_session():
     log(f"Восстановление сессии. Окон: {len(session)}")
 
     time.sleep(STARTUP_DELAY)
+    original_workspace = get_active_workspace().get("id")
     ordered, plans = build_restore_plan(session)
     bind_saved_monitors(session)
 
@@ -1062,6 +1073,8 @@ def restore_session():
     verify_placement(placed)
     if REFRESH_SPECIAL:
         refresh_special_workspaces(placed)
+    if original_workspace is not None and str(get_active_workspace().get("id")) != str(original_workspace):
+        focus_workspace(original_workspace)
     log("Восстановление завершено.")
 
 
