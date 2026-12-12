@@ -111,6 +111,16 @@ class RestorePlanTests(unittest.TestCase):
         self.assertIn("1", plans)
 
 
+class AnimationTests(unittest.TestCase):
+    def test_animations_are_restored_after_failure(self):
+        with mock.patch.object(session_manager, "animations_enabled", return_value=True), \
+                mock.patch.object(session_manager, "set_animations_enabled", return_value=True) as set_enabled, \
+                mock.patch.object(session_manager, "restore_session_impl", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                session_manager.restore_session()
+        self.assertEqual([call.args[0] for call in set_enabled.call_args_list], [False, True])
+
+
 class PlacementTests(unittest.TestCase):
     def test_first_tile_does_not_steal_focus(self):
         client = {
@@ -218,6 +228,15 @@ class TerminalTests(unittest.TestCase):
             _, command = session_manager.get_terminal_state(100)
         self.assertEqual(command, "btop")
 
+    def test_only_terminals_with_commands_are_opaque(self):
+        with mock.patch.object(session_manager, "TERMINAL_SHELL", "fish"), \
+                mock.patch.object(session_manager, "OPAQUE_TERMINAL_COMMANDS", True):
+            plain = session_manager.build_cmd(entry("foot", 0, 0, 100, 100))
+            vim = session_manager.build_cmd(entry("foot", 0, 0, 100, 100, command="vim"))
+        self.assertNotIn("colors-dark.alpha", plain)
+        self.assertIn("colors-dark.alpha=1.0", vim)
+        self.assertIn("colors-dark.blur=no", vim)
+
     def test_vim_arguments_are_preserved(self):
         with mock.patch.object(session_manager, "read_process_table", return_value=self.processes(301)), \
                 mock.patch.object(session_manager.os, "readlink", return_value="/home/user"), \
@@ -277,6 +296,13 @@ class FakeHyprland:
 
 
 class RestoreIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.animations_patch = mock.patch.object(session_manager, "animations_enabled", return_value=False)
+        self.animations_patch.start()
+
+    def tearDown(self):
+        self.animations_patch.stop()
+
     def test_restore_rebuilds_layout_in_bsp_order(self):
         session = [
             entry("a", 10, 10, 600, 1000, workspace=2),
@@ -293,6 +319,7 @@ class RestoreIntegrationTests(unittest.TestCase):
                 mock.patch.object(session_manager, "get_workspaces", return_value=[]),
                 mock.patch.object(session_manager, "get_monitors", return_value=[]),
                 mock.patch.object(session_manager, "get_active_workspace", side_effect=[{"id": 1}, {"id": 2}]),
+                mock.patch.object(session_manager, "get_active_window", side_effect=[{"address": "0xoriginal"}, {"address": "0xother"}]),
                 mock.patch.object(session_manager, "dispatch", fake.dispatch),
                 mock.patch.object(session_manager, "RESTORE_TIMEOUT", 1),
                 mock.patch.object(session_manager, "SETTLE_SECONDS", 0),
@@ -315,7 +342,10 @@ class RestoreIntegrationTests(unittest.TestCase):
         self.assertIn('hl.dsp.layout("preselect d")', fake.commands)
         self.assertIn('hl.dsp.layout("splitratio 1.200000 exact")', fake.commands)
         self.assertIn('hl.dsp.layout("splitratio 1.000000 exact")', fake.commands)
-        self.assertEqual(fake.commands[-1], 'hl.dsp.focus({ workspace = "1" })')
+        self.assertEqual(fake.commands[-2:], [
+            'hl.dsp.focus({ workspace = "1" })',
+            'hl.dsp.focus({ window = "address:0xoriginal" })',
+        ])
         self.assertEqual([c["workspace"]["id"] for c in fake.clients], [2, 2, 2])
         self.assertEqual([c["size"] for c in fake.clients], [[600, 1000], [400, 500], [400, 500]])
 

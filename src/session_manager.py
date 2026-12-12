@@ -54,7 +54,7 @@ DEFAULT_CONFIG = {
     "ignore_classes": ["", "xdg-desktop-portal-gtk", "xwaylandvideobridge"],
     "single_instance": ["steam", "discord", "spotify", "org.telegram.desktop", "thunderbird"],
     "terminals": {
-        "foot": "foot --working-directory={cwd} {shell}",
+        "foot": "foot {options}--working-directory={cwd} {shell}",
         "kitty": "kitty -d {cwd} {shell}",
         "konsole": "konsole --workdir {cwd} -e {shell}",
         "Alacritty": "alacritty --working-directory {cwd} -e {shell}",
@@ -62,6 +62,7 @@ DEFAULT_CONFIG = {
     "refresh_special": True,
     "restore_layout": True,
     "restore_browser_sessions": True,
+    "opaque_terminal_commands": True,
 }
 
 
@@ -113,6 +114,7 @@ TERMINALS = CONFIG["terminals"]
 REFRESH_SPECIAL = CONFIG["refresh_special"]
 RESTORE_LAYOUT = CONFIG["restore_layout"]
 RESTORE_BROWSER_SESSIONS = CONFIG["restore_browser_sessions"]
+OPAQUE_TERMINAL_COMMANDS = CONFIG["opaque_terminal_commands"]
 BROWSER_SESSION_ARGS = {
     "chromium": "--restore-last-session",
     "google-chrome": "--restore-last-session",
@@ -186,6 +188,36 @@ def get_active_workspace():
     except Exception as e:
         log(f"Ошибка получения активного рабочего стола: {e}")
         return {}
+
+
+def get_active_window():
+    try:
+        return json.loads(subprocess.check_output(["hyprctl", "activewindow", "-j"]))
+    except Exception as e:
+        log(f"Ошибка получения активного окна: {e}")
+        return {}
+
+
+def animations_enabled():
+    try:
+        result = json.loads(subprocess.check_output(["hyprctl", "getoption", "animations:enabled", "-j"]))
+        return bool(result.get("bool"))
+    except Exception as e:
+        log(f"Не удалось получить настройку анимаций: {e}")
+        return False
+
+
+def set_animations_enabled(enabled):
+    value = "true" if enabled else "false"
+    result = subprocess.run(
+        ["hyprctl", "eval", f"hl.config({{ animations = {{ enabled = {value} }} }})"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        log(f"Не удалось изменить анимации: {(result.stdout + result.stderr).strip()}")
+        return False
+    return True
 
 
 def focus_workspace(workspace):
@@ -748,7 +780,10 @@ def build_cmd(item):
         if item.get("command"):
             script = f"{item['command']}; exec {shlex.quote(TERMINAL_SHELL)}"
             shell = shlex.join([TERMINAL_SHELL, "-c", script])
-        return TERMINALS[cls].format(cwd=shlex.quote(cwd), shell=shell)
+        options = ""
+        if cls == "foot" and item.get("command") and OPAQUE_TERMINAL_COMMANDS:
+            options = "-o colors-dark.alpha=1.0 -o colors-dark.blur=no "
+        return TERMINALS[cls].format(cwd=shlex.quote(cwd), shell=shell, options=options)
     cmd = LAUNCH_COMMANDS.get(cls) or item.get("cmd")
     if not cmd:
         return None
@@ -1018,7 +1053,7 @@ def apply_layout_ratios(session, plans, addresses):
         converge_tiled_sizes(session, plan, addresses)
 
 
-def restore_session():
+def restore_session_impl():
     if not os.path.exists(SESSION_FILE):
         log("Файл сессии не найден.")
         return
@@ -1036,6 +1071,7 @@ def restore_session():
 
     time.sleep(STARTUP_DELAY)
     original_workspace = get_active_workspace().get("id")
+    original_window = get_active_window().get("address")
     ordered, plans = build_restore_plan(session)
     bind_saved_monitors(session)
 
@@ -1075,7 +1111,19 @@ def restore_session():
         refresh_special_workspaces(placed)
     if original_workspace is not None and str(get_active_workspace().get("id")) != str(original_workspace):
         focus_workspace(original_workspace)
+    if original_window and get_active_window().get("address") != original_window:
+        focus_window(original_window)
     log("Восстановление завершено.")
+
+
+def restore_session():
+    animations_were_enabled = animations_enabled()
+    animations_disabled = animations_were_enabled and set_animations_enabled(False)
+    try:
+        restore_session_impl()
+    finally:
+        if animations_disabled:
+            set_animations_enabled(True)
 
 
 if __name__ == "__main__":
