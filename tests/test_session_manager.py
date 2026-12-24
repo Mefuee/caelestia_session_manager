@@ -537,5 +537,64 @@ class MainEntryTest(unittest.TestCase):
             self.assertEqual(sm.main(["-h"]), 0)
 
 
+class LoadSessionTest(unittest.TestCase):
+    """load_session(): чтение v1/v2, битые данные, версия в meta."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.session_file = os.path.join(self.tmp.name, "session.json")
+        self.meta_file = os.path.join(self.tmp.name, "session-meta.json")
+        for name, path in (("SESSION_FILE", self.session_file),
+                           ("SESSION_META_FILE", self.meta_file)):
+            patcher = mock.patch.object(sm, name, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        log_patcher = mock.patch.object(sm, "log")
+        self.log_mock = log_patcher.start()
+        self.addCleanup(log_patcher.stop)
+
+    def write(self, data, name="session.json"):
+        with open(os.path.join(self.tmp.name, name), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def test_missing_session_returns_none(self):
+        self.assertIsNone(sm.load_session())
+
+    def test_valid_v1_array_reads(self):
+        self.write([{"class": "foot", "cmd": "foot"}])
+        self.assertEqual(sm.load_session(), [{"class": "foot", "cmd": "foot"}])
+
+    def test_invalid_root_type_returns_none(self):
+        self.write({"class": "foot"})
+        self.assertIsNone(sm.load_session())
+
+    def test_entry_without_class_returns_none(self):
+        self.write([{"cmd": "foot"}])
+        self.assertIsNone(sm.load_session())
+
+    def test_corrupt_json_returns_none(self):
+        with open(self.session_file, "w", encoding="utf-8") as f:
+            f.write("[{broken")
+        self.assertIsNone(sm.load_session())
+
+    def test_current_version_meta_is_silent(self):
+        self.write([{"class": "foot"}])
+        self.write({"version": sm.SESSION_VERSION}, "session-meta.json")
+        self.assertEqual(sm.load_session(), [{"class": "foot"}])
+        self.log_mock.assert_not_called()
+
+    def test_future_version_meta_warns_but_loads(self):
+        self.write([{"class": "foot"}])
+        self.write({"version": sm.SESSION_VERSION + 1}, "session-meta.json")
+        self.assertEqual(sm.load_session(), [{"class": "foot"}])
+        self.assertTrue(any("v3" in str(call) for call in self.log_mock.call_args_list))
+
+    def test_corrupt_meta_does_not_block_load(self):
+        self.write([{"class": "foot"}])
+        with open(self.meta_file, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        self.assertEqual(sm.load_session(), [{"class": "foot"}])
+
+
 if __name__ == "__main__":
     unittest.main()

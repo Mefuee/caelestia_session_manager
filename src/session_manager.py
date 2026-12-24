@@ -28,6 +28,8 @@ CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 STATE_DIR = os.path.join(STATE_HOME, "hyprland-session-manager")
 CACHE_DIR = os.path.join(CACHE_HOME, "hyprland-session-manager")
 SESSION_FILE = os.path.join(STATE_DIR, "session.json")
+SESSION_META_FILE = os.path.join(STATE_DIR, "session-meta.json")
+SESSION_VERSION = 2
 LOG_FILE = os.path.join(CACHE_DIR, "session-manager.log")
 LEGACY_SESSION_FILE = os.path.expanduser("~/.cache/hyprland-session.json")
 
@@ -779,11 +781,16 @@ def save_session():
         log("Окон для сохранения нет — старую сессию не перезаписываю.")
         return
 
+    # Формат v2: версия в отдельном файле рядом с session.json.
+    # Старый плоский массив остаётся читаемым (см. load_session),
+    # поэтому миграция не нужна.
     os.makedirs(STATE_DIR, exist_ok=True)
     tmp = SESSION_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(session, f, ensure_ascii=False, indent=1)
     os.replace(tmp, SESSION_FILE)
+    with open(SESSION_META_FILE, "w", encoding="utf-8") as f:
+        json.dump({"version": SESSION_VERSION}, f)
     configure_browser_sessions(session)
     log(f"Сессия сохранена. Окон: {len(session)}: {[s['class'] for s in session]}")
 
@@ -1088,10 +1095,15 @@ def apply_layout_ratios(session, plans, addresses):
         converge_tiled_sizes(session, plan, addresses)
 
 
-def restore_session_impl():
+def load_session():
+    """Читает session.json (и, при наличии, session-meta.json).
+
+    Возвращает список окон или None, если сессию прочитать нельзя.
+    Формат v1 (плоский массив) читается так же, как v2: окно-словарь
+    валидируется одинаково, версия нужна только для диагностики."""
     if not os.path.exists(SESSION_FILE):
         log("Файл сессии не найден.")
-        return
+        return None
     try:
         with open(SESSION_FILE, "r", encoding="utf-8") as f:
             session = json.load(f)
@@ -1101,6 +1113,23 @@ def restore_session_impl():
             raise ValueError("у каждого окна должен быть непустой строковый class")
     except (OSError, json.JSONDecodeError, ValueError) as e:
         log(f"Не удалось прочитать сессию: {e}")
+        return None
+    if os.path.isfile(SESSION_META_FILE):
+        try:
+            with open(SESSION_META_FILE, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            version = meta.get("version") if isinstance(meta, dict) else None
+            if version != SESSION_VERSION:
+                log(f"Формат сессии v{version}, ожидался v{SESSION_VERSION}; "
+                    "пытаюсь восстановить как есть.")
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass  # битая метаданная не мешает восстановлению
+    return session
+
+
+def restore_session_impl():
+    session = load_session()
+    if session is None:
         return
     log(f"Восстановление сессии. Окон: {len(session)}")
 
