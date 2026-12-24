@@ -8,6 +8,8 @@
 import configparser
 import glob
 import json
+import logging
+import logging.handlers
 import os
 import re
 import shlex
@@ -29,10 +31,10 @@ SESSION_FILE = os.path.join(STATE_DIR, "session.json")
 LOG_FILE = os.path.join(CACHE_DIR, "session-manager.log")
 LEGACY_SESSION_FILE = os.path.expanduser("~/.cache/hyprland-session.json")
 
-# Лог не должен расти бесконечно: при превышении LOG_MAX_BYTES
-# оставляем последние LOG_KEEP_LINES строк.
+# Лог не должен расти бесконечно: RotatingFileHandler держит не больше
+# LOG_MAX_BYTES на файл и хранит LOG_BACKUP_COUNT резервных копий.
 LOG_MAX_BYTES = 256 * 1024
-LOG_KEEP_LINES = 500
+LOG_BACKUP_COUNT = 3
 
 
 def migrate_legacy_session():
@@ -133,26 +135,37 @@ LAYOUT_SIZE_TOLERANCE = 6
 GAP_ROUNDING_BUFFER = 4
 
 
-def log(msg):
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
-        f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
-    print(msg)
+def setup_logger():
+    """Лог в файл с ротацией + дублирование в stdout.
 
-
-def trim_log():
-    """Обрезаем разросшийся лог, оставляя последние строки."""
+    RotatingFileHandler сам обрезает разросшийся лог (не больше
+    LOG_MAX_BYTES на файл, LOG_BACKUP_COUNT копий), поэтому ручное
+    обслуживание больше не нужно. Записи содержат дату, а не только
+    время — лог переживает ночные границы."""
+    logger = logging.getLogger("session_manager")
+    if logger.handlers:  # повторный импорт/вызов не плодит обработчики
+        return logger
+    logger.setLevel(logging.INFO)
     try:
-        if not os.path.isfile(LOG_FILE) or os.path.getsize(LOG_FILE) < LOG_MAX_BYTES:
-            return
-        with open(LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
-        tmp = LOG_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.writelines(lines[-LOG_KEEP_LINES:])
-        os.replace(tmp, LOG_FILE)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        file_handler = logging.handlers.RotatingFileHandler(
+            LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(
+            logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+        )
+        logger.addHandler(file_handler)
     except OSError:
-        pass  # обслуживание лога не должно ломать основную работу
+        pass  # недоступный кэш не должен ломать основную работу
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(console)
+    return logger
+
+
+def log(msg):
+    setup_logger().info(msg)
 
 
 # ───────────────────────── Hyprland ─────────────────────────
