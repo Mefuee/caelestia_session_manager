@@ -422,5 +422,23 @@ class SaveTests(unittest.TestCase):
         self.assertEqual(saved[1]["monitor"], "HDMI-A-1")
 
 
+class ExampleConfigTest(unittest.TestCase):
+    """config.example.json должен быть валидным и актуальным."""
+
+    def test_example_config_is_valid(self):
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "config.example.json",
+        )
+        with open(path, encoding="utf-8") as handle:
+            config = json.load(handle)
+        # Все ключи примера должны быть реально поддержаны скриптом.
+        self.assertTrue(set(config).issubset(sm.SETTINGS_KEYS))
+        # Оболочка терминала не должна быть захардкожена: fish — лишь
+        # пример, и в дефолтах у него есть fallback ("").
+        self.assertNotIn("terminal_shell", config)
+        self.assertEqual(sm.SETTINGS["terminal_shell"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,6 @@
   "restore_timeout": 45,
   "startup_delay": 1,
   "settle_seconds": 2,
-  "terminal_shell": "fish",
   "launch_commands": {},
   "ignore_classes": [
     "",
