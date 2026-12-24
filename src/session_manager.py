@@ -135,6 +135,14 @@ FIREFOX_PROFILE_ROOTS = {
 }
 LAYOUT_SIZE_TOLERANCE = 6
 GAP_ROUNDING_BUFFER = 4
+# Интервалы опроса состояния при восстановлении (вместо фиксированных sleep).
+VERIFY_TIMEOUT = 1.0
+VERIFY_POLL = 0.1
+SPECIAL_TOGGLE_WAIT = 0.4
+FOCUS_SETTLE = 0.1
+LAUNCH_POLL = 0.05
+SETTLE_POLL = 0.1
+LAYOUT_POLL = 0.06
 
 
 def setup_logger():
@@ -856,22 +864,33 @@ def place_window(c, item):
 
 
 def verify_placement(placed):
-    """Перечитываем окна и повторяем перенос, если окно оказалось не там."""
-    time.sleep(0.2)
-    clients = {c["address"]: c for c in get_clients()}
-    bad = 0
-    for addr, item in placed:
-        c = clients.get(addr)
-        if not c:
-            log(f"  {item['class']}: окно пропало")
-            continue
-        target, actual = item.get("workspace", 1), workspace_target(c)
-        if str(actual) != str(target):
-            bad += 1
-            log(f"  {item['class']}: сейчас на {actual}, ожидалось {target} — повторяю перенос")
-            move_to_workspace(addr, target)
-    if not bad:
-        log("Проверка: все окна на своих местах.")
+    """Перечитываем окна и повторяем перенос, если окно оказалось не там.
+
+    Ждём состояния, а не время: пока есть окна не на своих местах, делаем
+    повторные попытки (перенос + короткий poll). Если Hyprland так и не
+    уложил окна, последний прогон всё равно повторяет перенос — поведение
+    как у прежней версии с фиксированным sleep(0.2), но на практике
+    проверка обычно проходит с первой попытки."""
+    deadline = time.monotonic() + VERIFY_TIMEOUT
+    while True:
+        clients = {c["address"]: c for c in get_clients()}
+        bad = 0
+        for addr, item in placed:
+            c = clients.get(addr)
+            if not c:
+                log(f"  {item['class']}: окно пропало")
+                continue
+            target, actual = item.get("workspace", 1), workspace_target(c)
+            if str(actual) != str(target):
+                bad += 1
+                log(f"  {item['class']}: сейчас на {actual}, ожидалось {target} — повторяю перенос")
+                move_to_workspace(addr, target)
+        if not bad:
+            log("Проверка: все окна на своих местах.")
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(VERIFY_POLL)
 
 
 def refresh_special_workspaces(placed):
@@ -892,10 +911,10 @@ def refresh_special_workspaces(placed):
         log(f"  обновляю {name}")
         if not toggle_special(short):
             continue
-        time.sleep(0.4)
+        time.sleep(SPECIAL_TOGGLE_WAIT)
         for a in addrs:  # то же, что делает клик по окну в панели
             focus_window(a)
-            time.sleep(0.2)
+            time.sleep(FOCUS_SETTLE)
         toggle_special(short)
 
 
@@ -959,7 +978,7 @@ def launch_and_wait(item, known):
             if c.get("class") == cls and addr not in known and c.get("mapped", True):
                 known.add(addr)
                 return c
-        time.sleep(0.05)
+        time.sleep(LAUNCH_POLL)
     log(f"Не дождался окна {cls} за {RESTORE_TIMEOUT} с")
     return None
 
@@ -1010,7 +1029,7 @@ def settle_and_recover(session, steps, addresses, known):
                 missing_since.pop(index, None)
         if not any(addr not in alive for addr in addresses.values()) and now >= settle_deadline:
             return
-        time.sleep(0.1)
+        time.sleep(SETTLE_POLL)
 
 
 def correct_internal_ratios(plan, addresses):
@@ -1047,7 +1066,7 @@ def correct_internal_ratios(plan, addresses):
             break
         if not out_of_tolerance or not dispatched:
             return
-        time.sleep(0.06)
+        time.sleep(LAYOUT_POLL)
 
 
 def converge_tiled_sizes(session, plan, addresses):
@@ -1078,7 +1097,7 @@ def converge_tiled_sizes(session, plan, addresses):
             break
         if not out_of_tolerance or not dispatched:
             return
-        time.sleep(0.06)
+        time.sleep(LAYOUT_POLL)
 
 
 def apply_layout_ratios(session, plans, addresses):

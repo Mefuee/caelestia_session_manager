@@ -596,5 +596,65 @@ class LoadSessionTest(unittest.TestCase):
         self.assertEqual(sm.load_session(), [{"class": "foot"}])
 
 
+class VerifyPlacementTest(unittest.TestCase):
+    """verify_placement(): ожидание состояния вместо фиксированного sleep."""
+
+    def setUp(self):
+        self.placed = [("0xa", {"class": "a", "workspace": 2})]
+        self.moves = []
+        self.clock = {"t": 0.0}
+
+    def _patch(self, snapshots):
+        calls = {"n": 0}
+
+        def get_clients():
+            snapshot = snapshots[min(calls["n"], len(snapshots) - 1)]
+            calls["n"] += 1
+            return snapshot
+
+        def move(addr, ws):
+            self.moves.append((addr, ws))
+            return True
+
+        def sleep(seconds):
+            self.clock["t"] += seconds
+
+        return [
+            mock.patch.object(sm, "get_clients", get_clients),
+            mock.patch.object(sm, "move_to_workspace", side_effect=move),
+            mock.patch.object(sm.time, "sleep", sleep),
+            mock.patch.object(sm.time, "monotonic", lambda: self.clock["t"]),
+            mock.patch.object(sm, "VERIFY_TIMEOUT", 0.3),
+            mock.patch.object(sm, "VERIFY_POLL", 0.1),
+            mock.patch.object(sm, "log", lambda _: None),
+        ]
+
+    def _run(self, patches):
+        for patch in patches:
+            patch.start()
+        self.addCleanup(lambda: [p.stop() for p in reversed(patches)])
+        sm.verify_placement(self.placed)
+
+    def test_all_placed_first_attempt_no_sleep(self):
+        good = [{"address": "0xa", "workspace": {"id": 2, "name": "2"}}]
+        self._run(self._patch([good]))
+        self.assertEqual(self.moves, [])
+        self.assertEqual(self.clock["t"], 0.0)
+
+    def test_wrong_workspace_retries_until_placed(self):
+        wrong = [{"address": "0xa", "workspace": {"id": 1, "name": "1"}}]
+        good = [{"address": "0xa", "workspace": {"id": 2, "name": "2"}}]
+        self._run(self._patch([wrong, good]))
+        self.assertEqual(self.moves, [("0xa", 2)])
+        self.assertEqual(self.clock["t"], 0.1)
+
+    def test_gives_up_after_timeout(self):
+        wrong = [{"address": "0xa", "workspace": {"id": 1, "name": "1"}}]
+        self._run(self._patch([wrong]))
+        # 0.3 / 0.1 => 3 паузы и 4 проверки (первая + 3 повтора).
+        self.assertEqual(len(self.moves), 4)
+        self.assertAlmostEqual(self.clock["t"], 0.3)
+
+
 if __name__ == "__main__":
     unittest.main()
