@@ -226,10 +226,15 @@ def focus_workspace(workspace):
 
 def dispatch(expr):
     """expr — Lua-выражение диспетчера. hyprctl сам оборачивает его в
-    `return hl.dispatch(<expr>)`, поэтому внешний hl.dispatch(...) писать не нужно."""
+    `return hl.dispatch(<expr>)`, поэтому внешний hl.dispatch(...) писать не нужно.
+
+    Успех — код 0 и вывод, не начинающийся с `error` (проверено на
+    Hyprland 0.57: ok/rc=0 против `error: ...`/rc=7). Подстроковый поиск
+    "error" по всему выводу давал ложные срабатывания, когда слово
+    встречается в аргументах выражения или в пути к окну."""
     r = subprocess.run(["hyprctl", "dispatch", expr], capture_output=True, text=True)
     out = (r.stdout + r.stderr).strip()
-    if r.returncode != 0 or "error" in out.lower():
+    if r.returncode != 0 or out.lower().startswith("error"):
         log(f"  dispatch не сработал: {expr}\n    ответ: {out}")
         return False
     return True

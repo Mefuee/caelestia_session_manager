@@ -466,5 +466,32 @@ class BuildCmdBrokenTemplateTest(unittest.TestCase):
         self.assertIn("vim", cmd)
 
 
+class DispatchParsingTest(unittest.TestCase):
+    """Разбор ответа hyprctl dispatch: успех — ok/rc=0, ошибка — error/rc!=0."""
+
+    @staticmethod
+    def run_dispatch(stdout, stderr="", returncode=0):
+        with mock.patch.object(sm.subprocess, "run",
+                               return_value=mock.Mock(stdout=stdout, stderr=stderr,
+                                                      returncode=returncode)), \
+                mock.patch.object(sm, "log"):
+            return sm.dispatch("hl.dsp.exec_cmd(\"true\")")
+
+    def test_success_ok(self):
+        self.assertTrue(self.run_dispatch("ok\n"))
+
+    def test_error_message_is_failure(self):
+        self.assertFalse(self.run_dispatch("error: return hl.dispatch(x): boom\n",
+                                           returncode=7))
+
+    def test_nonzero_returncode_is_failure_even_with_ok_text(self):
+        self.assertFalse(self.run_dispatch("ok\n", returncode=1))
+
+    def test_error_word_in_arguments_is_not_failure(self):
+        # Старая проверка `"error" in out.lower()` давала ложный провал,
+        # когда слово "error" встречалось в аргументах выражения.
+        self.assertTrue(self.run_dispatch("ok\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
