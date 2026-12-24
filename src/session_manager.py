@@ -1148,18 +1148,35 @@ def restore_session():
             set_animations_enabled(True)
 
 
-if __name__ == "__main__":
-    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+def main(argv=None):
+    """Точка входа. Возвращает код возврата процесса.
+
+    Без HYPRLAND_INSTANCE_SIGNATURE (скрипт запустили вне сессии Hyprland —
+    например, из systemd-таймера до логина) сразу выходим с понятной
+    ошибкой и кодом 1: hyprctl всё равно не сможет подключиться."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    arg = argv[0] if argv else ""
     if arg in ("-h", "--help"):
         print(__doc__.strip())
-    elif arg == "save":
-        migrate_legacy_session()
-        trim_log()
+        return 0
+    if arg not in ("save", "restore"):
+        print("Использование: session_manager.py [save|restore]", file=sys.stderr)
+        return 2
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        print(
+            "HYPRLAND_INSTANCE_SIGNATURE не задан: скрипт запущен вне сессии "
+            "Hyprland. Запускайте save/restore из lua-хука Hyprland или "
+            "systemd-сервиса с импортированным окружением.",
+            file=sys.stderr,
+        )
+        return 1
+    migrate_legacy_session()
+    if arg == "save":
         save_session()
-    elif arg == "restore":
-        migrate_legacy_session()
-        trim_log()
-        restore_session()
     else:
-        print("Использование: session_manager.py [save|restore]")
-        sys.exit(2)
+        restore_session()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

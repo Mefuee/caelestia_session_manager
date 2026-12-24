@@ -493,5 +493,49 @@ class DispatchParsingTest(unittest.TestCase):
         self.assertTrue(self.run_dispatch("ok\n"))
 
 
+class MainEntryTest(unittest.TestCase):
+    """main(): fail-fast вне Hyprland и коды возврата."""
+
+    def test_save_without_hyprland_env_fails_fast(self):
+        env = {k: v for k, v in os.environ.items()
+               if k != "HYPRLAND_INSTANCE_SIGNATURE"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sm, "save_session") as save, \
+                mock.patch.object(sm, "migrate_legacy_session") as migrate:
+            rc = sm.main(["save"])
+        self.assertEqual(rc, 1)
+        save.assert_not_called()
+        migrate.assert_not_called()
+
+    def test_restore_without_hyprland_env_fails_fast(self):
+        env = {k: v for k, v in os.environ.items()
+               if k != "HYPRLAND_INSTANCE_SIGNATURE"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sm, "restore_session") as restore:
+            rc = sm.main(["restore"])
+        self.assertEqual(rc, 1)
+        restore.assert_not_called()
+
+    def test_save_with_hyprland_env_runs(self):
+        with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "sig"}), \
+                mock.patch.object(sm, "migrate_legacy_session"), \
+                mock.patch.object(sm, "save_session") as save:
+            rc = sm.main(["save"])
+        self.assertEqual(rc, 0)
+        save.assert_called_once()
+
+    def test_unknown_command_returns_2(self):
+        with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "sig"}):
+            self.assertEqual(sm.main(["bogus"]), 2)
+            self.assertEqual(sm.main([]), 2)
+
+    def test_help_returns_0_without_env(self):
+        env = {k: v for k, v in os.environ.items()
+               if k != "HYPRLAND_INSTANCE_SIGNATURE"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(sm.main(["--help"]), 0)
+            self.assertEqual(sm.main(["-h"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
