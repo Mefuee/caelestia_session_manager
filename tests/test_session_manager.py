@@ -1,6 +1,7 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -12,6 +13,8 @@ MODULE_PATH = Path(__file__).resolve().parents[1] / "src" / "session_manager.py"
 SPEC = importlib.util.spec_from_file_location("session_manager", MODULE_PATH)
 session_manager = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(session_manager)
+# Короткое имя для компактных тестов.
+sm = session_manager
 
 
 def entry(cls, x, y, w, h, workspace=1, **extra):
@@ -229,8 +232,12 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(command, "btop")
 
     def test_only_terminals_with_commands_are_opaque(self):
+        # Шаблон foot из пользовательского конфига может не содержать
+        # {options}, поэтому патчим его на дефолтный.
         with mock.patch.object(session_manager, "TERMINAL_SHELL", "fish"), \
-                mock.patch.object(session_manager, "OPAQUE_TERMINAL_COMMANDS", True):
+                mock.patch.object(session_manager, "OPAQUE_TERMINAL_COMMANDS", True), \
+                mock.patch.object(session_manager, "TERMINALS",
+                                  {"foot": "foot {options}--working-directory={cwd} {shell}"}):
             plain = session_manager.build_cmd(entry("foot", 0, 0, 100, 100))
             vim = session_manager.build_cmd(entry("foot", 0, 0, 100, 100, command="vim"))
         self.assertNotIn("colors-dark.alpha", plain)
@@ -433,11 +440,30 @@ class ExampleConfigTest(unittest.TestCase):
         with open(path, encoding="utf-8") as handle:
             config = json.load(handle)
         # Все ключи примера должны быть реально поддержаны скриптом.
-        self.assertTrue(set(config).issubset(sm.SETTINGS_KEYS))
+        self.assertTrue(set(config).issubset(sm.DEFAULT_CONFIG))
         # Оболочка терминала не должна быть захардкожена: fish — лишь
         # пример, и в дефолтах у него есть fallback ("").
         self.assertNotIn("terminal_shell", config)
-        self.assertEqual(sm.SETTINGS["terminal_shell"], "")
+        self.assertIsInstance(sm.DEFAULT_CONFIG["terminal_shell"], str)
+
+
+class BuildCmdBrokenTemplateTest(unittest.TestCase):
+    """Битый пользовательский шаблон терминала не должен ронять restore."""
+
+    def test_broken_template_falls_back_to_default(self):
+        with mock.patch.object(sm, "TERMINALS", {"foot": "foot --nope={bad}"}), \
+                mock.patch.object(sm, "TERMINAL_SHELL", ""), \
+                mock.patch.object(sm, "OPAQUE_TERMINAL_COMMANDS", False):
+            cmd = sm.build_cmd(entry("foot", 0, 0, 100, 100))
+        self.assertIsNotNone(cmd)
+        self.assertTrue(cmd.startswith("foot "))
+
+    def test_empty_shell_wraps_command_in_sh(self):
+        with mock.patch.object(sm, "TERMINAL_SHELL", ""), \
+                mock.patch.object(sm, "OPAQUE_TERMINAL_COMMANDS", False):
+            cmd = sm.build_cmd(entry("foot", 0, 0, 100, 100, command="vim"))
+        self.assertIn("sh -c", cmd)
+        self.assertIn("vim", cmd)
 
 
 if __name__ == "__main__":

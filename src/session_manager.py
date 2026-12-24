@@ -776,14 +776,31 @@ def build_cmd(item):
     cls = item["class"]
     if cls in TERMINALS:
         cwd = item.get("cwd") or os.path.expanduser("~")
-        shell = TERMINAL_SHELL
+        # Пустая терминальная оболочка в конфиге — не приговор: оборачиваем
+        # команды в sh, а не в пустую строку.
+        shell = TERMINAL_SHELL or "sh"
         if item.get("command"):
-            script = f"{item['command']}; exec {shlex.quote(TERMINAL_SHELL)}"
-            shell = shlex.join([TERMINAL_SHELL, "-c", script])
+            script = f"{item['command']}; exec {shlex.quote(shell)}"
+            shell = shlex.join([shell, "-c", script])
         options = ""
         if cls == "foot" and item.get("command") and OPAQUE_TERMINAL_COMMANDS:
             options = "-o colors-dark.alpha=1.0 -o colors-dark.blur=no "
-        return TERMINALS[cls].format(cwd=shlex.quote(cwd), shell=shell, options=options)
+        template = TERMINALS[cls]
+        try:
+            return template.format(cwd=shlex.quote(cwd), shell=shell, options=options)
+        except (KeyError, IndexError, ValueError) as e:
+            # Битый пользовательский шаблон (неизвестный плейсхолдер и т.п.)
+            # не должен ронять восстановление всей сессии.
+            log(f"Шаблон терминала {cls!r} нерасторжим ({e}); использую дефолт.")
+            fallback = DEFAULT_CONFIG["terminals"].get(cls)
+            if fallback:
+                try:
+                    return fallback.format(
+                        cwd=shlex.quote(cwd), shell=shell, options=options
+                    )
+                except (KeyError, IndexError, ValueError):
+                    pass
+            return item.get("cmd") or cls
     cmd = LAUNCH_COMMANDS.get(cls) or item.get("cmd")
     if not cmd:
         return None
