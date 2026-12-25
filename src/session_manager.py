@@ -143,6 +143,7 @@ FOCUS_SETTLE = 0.1
 LAUNCH_POLL = 0.05
 SETTLE_POLL = 0.1
 LAYOUT_POLL = 0.06
+STARTUP_POLL = 0.05
 # Максимум итераций сходимости для внутренних пропорций и размеров.
 LAYOUT_MAX_ITERATIONS = 6
 
@@ -1165,13 +1166,32 @@ def load_session():
     return session
 
 
+def wait_for_hyprland():
+    """Ждёт готовности Hyprland вместо фиксированного sleep в начале restore.
+
+    Lua-хук может сработать до того, как композитор полностью инициализирован,
+    и hyprctl в этот момент ещё не отвечает. Опрашиваем `monitors` до первой
+    успешной выдачи, но не дольше STARTUP_DELAY секунд: на живой сессии первый
+    же опрос обычно проходит сразу, а в самом плохом случае теряем не больше
+    прежней задержки. По истечении дедлайна возвращаем False — восстановление
+    всё равно продолжается, последующие вызовы hyprctl сообщат о проблеме."""
+    deadline = time.monotonic() + STARTUP_DELAY
+    while True:
+        if get_monitors():
+            return True
+        if time.monotonic() >= deadline:
+            log(f"Hyprland не ответил за {STARTUP_DELAY} с; продолжаю восстановление.")
+            return False
+        time.sleep(STARTUP_POLL)
+
+
 def restore_session_impl():
     session = load_session()
     if session is None:
         return
     log(f"Восстановление сессии. Окон: {len(session)}")
 
-    time.sleep(STARTUP_DELAY)
+    wait_for_hyprland()
     original_workspace = get_active_workspace().get("id")
     original_window = get_active_window().get("address")
     ordered, plans = build_restore_plan(session)

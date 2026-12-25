@@ -40,7 +40,7 @@
       (`e38bf48`)
 - [x] 4d. Кэш снимка `clients` между проходами сходимости раскладки, один снимок на
       `apply_layout_ratios` (`9cc70f1`)
-- [ ] 4e. Убрать фиксированный `time.sleep(STARTUP_DELAY)` в начале restore: ждать готовности
+- [x] 4e. Убрать фиксированный `time.sleep(STARTUP_DELAY)` в начале restore: ждать готовности
       Hyprland poll-ом (`monitors` непустой) с дедлайном; тесты
 - [ ] 4f. Проброс единственного снимка `clients` в `verify_placement` / `launch_and_wait` /
       `settle_and_recover` / `save_session` вместо повторных `get_clients()`

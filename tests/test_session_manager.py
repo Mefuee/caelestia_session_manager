@@ -324,7 +324,7 @@ class RestoreIntegrationTests(unittest.TestCase):
                 mock.patch.object(session_manager, "SESSION_FILE", str(session_file)),
                 mock.patch.object(session_manager, "get_clients", fake.get_clients),
                 mock.patch.object(session_manager, "get_workspaces", return_value=[]),
-                mock.patch.object(session_manager, "get_monitors", return_value=[]),
+                mock.patch.object(session_manager, "get_monitors", return_value=[{"name": "DP-1"}]),
                 mock.patch.object(session_manager, "get_active_workspace", side_effect=[{"id": 1}, {"id": 2}]),
                 mock.patch.object(session_manager, "get_active_window", side_effect=[{"address": "0xoriginal"}, {"address": "0xother"}]),
                 mock.patch.object(session_manager, "dispatch", fake.dispatch),
@@ -375,6 +375,36 @@ class RestoreIntegrationTests(unittest.TestCase):
                     mock.patch.object(session_manager, "log", lambda _: None):
                 session_manager.restore_session()
         get_clients.assert_not_called()
+
+
+class StartupWaitTest(unittest.TestCase):
+    """wait_for_hyprland(): poll готовности вместо фиксированного sleep."""
+
+    def test_ready_on_first_poll_does_not_sleep(self):
+        with mock.patch.object(sm, "get_monitors", return_value=[{"name": "DP-1"}]) as monitors, \
+                mock.patch.object(sm.time, "sleep") as sleep:
+            self.assertTrue(sm.wait_for_hyprland())
+        monitors.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_waits_until_monitors_appear(self):
+        responses = [[], [], [{"name": "DP-1"}]]
+        sleeps = []
+        with mock.patch.object(sm, "get_monitors", side_effect=responses), \
+                mock.patch.object(sm.time, "sleep", sleeps.append), \
+                mock.patch.object(sm, "log") as log:
+            self.assertTrue(sm.wait_for_hyprland())
+        self.assertEqual(len(sleeps), 2)
+        self.assertTrue(all(s == sm.STARTUP_POLL for s in sleeps))
+        log.assert_not_called()
+
+    def test_gives_up_after_startup_delay(self):
+        with mock.patch.object(sm, "get_monitors", return_value=[]), \
+                mock.patch.object(sm.time, "sleep", lambda _: None), \
+                mock.patch.object(sm, "STARTUP_DELAY", 0.05), \
+                mock.patch.object(sm, "log") as log:
+            self.assertFalse(sm.wait_for_hyprland())
+        self.assertTrue(any("не ответил" in str(call) for call in log.call_args_list))
 
 
 class SaveTests(unittest.TestCase):
