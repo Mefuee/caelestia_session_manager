@@ -656,5 +656,67 @@ class VerifyPlacementTest(unittest.TestCase):
         self.assertAlmostEqual(self.clock["t"], 0.3)
 
 
+class LayoutConvergenceCacheTest(unittest.TestCase):
+    """correct_internal_ratios / converge_tiled_sizes: снимок clients вместо
+    повторных вызовов get_clients()."""
+
+    def test_converge_uses_provided_snapshot_without_polling(self):
+        session = [entry("a", 0, 0, 800, 600)]
+        plan = {"steps": [{"index": 0}], "pixel_ratios": []}
+        snapshot = {"0x1": {"address": "0x1", "size": [800, 600]}}
+        with mock.patch.object(sm, "get_clients") as get_clients, \
+                mock.patch.object(sm, "resize_window") as resize, \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.converge_tiled_sizes(session, plan, {0: "0x1"}, clients=snapshot)
+        get_clients.assert_not_called()
+        resize.assert_not_called()
+
+    def test_converge_resizes_when_snapshot_off(self):
+        session = [entry("a", 0, 0, 800, 600)]
+        plan = {"steps": [{"index": 0}], "pixel_ratios": []}
+        snapshot = {"0x1": {"address": "0x1", "size": [700, 600]}}
+        with mock.patch.object(sm, "get_clients") as get_clients, \
+                mock.patch.object(sm, "resize_window") as resize, \
+                mock.patch.object(sm.time, "sleep", lambda _: None), \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.converge_tiled_sizes(session, plan, {0: "0x1"}, clients=snapshot)
+        resize.assert_called_once_with("0x1", (800, 600))
+        # После resize снимок инвалидирован — один честный повторный опрос,
+        # а не по одному на каждую итерацию.
+        get_clients.assert_called_once()
+
+    def test_correct_ratios_uses_provided_snapshot(self):
+        plan = {"pixel_ratios": [
+            {"first": 0, "second": 1, "ratio": 0.5, "horizontal": True},
+        ]}
+        addresses = {0: "0x1", 1: "0x2"}
+        snapshot = {
+            "0x1": {"address": "0x1", "size": [600, 500]},
+            "0x2": {"address": "0x2", "size": [400, 500]},
+        }
+        with mock.patch.object(sm, "get_clients") as get_clients, \
+                mock.patch.object(sm, "resize_window") as resize, \
+                mock.patch.object(sm.time, "sleep", lambda _: None), \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.correct_internal_ratios(plan, addresses, clients=snapshot)
+        # first=600, second=400 => цель 500, дельта -100 (горизонтально).
+        resize.assert_called_once_with("0x1", (-100, 0), relative=True)
+        # Снимок отработан без опроса; get_clients вызван ровно один раз —
+        # уже после инвалидации снимка.
+        get_clients.assert_called_once()
+
+    def test_converge_stops_after_max_iterations(self):
+        session = [entry("a", 0, 0, 800, 600)]
+        plan = {"steps": [{"index": 0}], "pixel_ratios": []}
+        # Снимок всегда «плохой» — resize никогда не помогает.
+        snapshot = {"0x1": {"address": "0x1", "size": [700, 600]}}
+        with mock.patch.object(sm, "get_clients", return_value=[snapshot["0x1"]]), \
+                mock.patch.object(sm, "resize_window") as resize, \
+                mock.patch.object(sm.time, "sleep", lambda _: None), \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.converge_tiled_sizes(session, plan, {0: "0x1"})
+        self.assertLessEqual(resize.call_count, sm.LAYOUT_MAX_ITERATIONS)
+
+
 if __name__ == "__main__":
     unittest.main()

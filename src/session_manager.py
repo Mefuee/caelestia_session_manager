@@ -143,6 +143,8 @@ FOCUS_SETTLE = 0.1
 LAUNCH_POLL = 0.05
 SETTLE_POLL = 0.1
 LAYOUT_POLL = 0.06
+# Максимум итераций сходимости для внутренних пропорций и размеров.
+LAYOUT_MAX_ITERATIONS = 6
 
 
 def setup_logger():
@@ -1032,13 +1034,18 @@ def settle_and_recover(session, steps, addresses, known):
         time.sleep(SETTLE_POLL)
 
 
-def correct_internal_ratios(plan, addresses):
+def correct_internal_ratios(plan, addresses, clients=None):
+    """Подгоняет внутренние пропорции сплитов.
+
+    clients — необязательный снимок get_clients(); если не передан,
+    каждый проход заново опрашивает Hyprland."""
     steps = plan["pixel_ratios"]
     if not steps:
         return
     last_delta = {}
-    for _ in range(len(steps) + 2):
-        clients = {c.get("address"): c for c in get_clients()}
+    for _ in range(min(len(steps) + 2, LAYOUT_MAX_ITERATIONS)):
+        if clients is None:
+            clients = {c.get("address"): c for c in get_clients()}
         dispatched = False
         out_of_tolerance = False
         for step in steps:
@@ -1066,14 +1073,21 @@ def correct_internal_ratios(plan, addresses):
             break
         if not out_of_tolerance or not dispatched:
             return
+        # Снимок устарел после resize — перечитываем состояние.
+        clients = None
         time.sleep(LAYOUT_POLL)
 
 
-def converge_tiled_sizes(session, plan, addresses):
+def converge_tiled_sizes(session, plan, addresses, clients=None):
+    """Подтягивает размеры тайлов к сохранённым.
+
+    clients — необязательный снимок get_clients(); если не передан,
+    каждый проход заново опрашивает Hyprland."""
     indices = sorted(step["index"] for step in plan["steps"])
     best_seen = {}
-    for _ in range(len(indices) + 2):
-        clients = {c.get("address"): c for c in get_clients()}
+    for _ in range(min(len(indices) + 2, LAYOUT_MAX_ITERATIONS)):
+        if clients is None:
+            clients = {c.get("address"): c for c in get_clients()}
         dispatched = False
         out_of_tolerance = False
         for index in indices:
@@ -1097,6 +1111,8 @@ def converge_tiled_sizes(session, plan, addresses):
             break
         if not out_of_tolerance or not dispatched:
             return
+        # Снимок устарел после resize — перечитываем состояние.
+        clients = None
         time.sleep(LAYOUT_POLL)
 
 
@@ -1111,7 +1127,10 @@ def apply_layout_ratios(session, plans, addresses):
             focus_window(addr)
             layout_message(f"splitratio {step['ratio'] * 2:.6f} exact")
         correct_internal_ratios(plan, addresses)
-        converge_tiled_sizes(session, plan, addresses)
+        # Один снимок окон на оба прохода сходимости: если размеры уже
+        # в допуске, converge_tiled_sizes не тратит ни одного hyprctl.
+        clients = {c.get("address"): c for c in get_clients()}
+        converge_tiled_sizes(session, plan, addresses, clients=clients)
 
 
 def load_session():
