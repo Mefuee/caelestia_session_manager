@@ -36,6 +36,7 @@ CONFIG="$TEST_HOME/.config/hyprland-session-manager/config.json"
 SERVICE_UNIT="$TEST_HOME/.config/systemd/user/hyprland-session-save.service"
 TIMER_UNIT="$TEST_HOME/.config/systemd/user/hyprland-session-save.timer"
 EXIT_UNIT="$TEST_HOME/.config/systemd/user/hyprland-session-save-on-exit.service"
+RESTORE_UNIT="$TEST_HOME/.config/systemd/user/hyprland-session-restore.service"
 HOOK="$TEST_HOME/.config/caelestia/hypr-user.lua"
 LOADER='dofile(os.getenv("HOME")'
 
@@ -50,6 +51,7 @@ step "fresh install"
 [ -f "$SERVICE_UNIT" ]
 [ -f "$TIMER_UNIT" ]
 [ -f "$EXIT_UNIT" ]
+[ -f "$RESTORE_UNIT" ]
 [ -f "$HOOK" ]
 grep -qF "$LOADER" "$HOOK"
 grep -qF 'hl.on("hyprland.shutdown"' "$LUA"
@@ -64,6 +66,7 @@ step "uninstall (--purge) after a clean install"
 [ ! -e "$SERVICE_UNIT" ]
 [ ! -e "$TIMER_UNIT" ]
 [ ! -e "$EXIT_UNIT" ]
+[ ! -e "$RESTORE_UNIT" ]
 [ ! -e "$HOOK" ]   # created by the installer -> removed with it
 echo "everything removed"
 

@@ -114,6 +114,9 @@ Step by step:
      activates, then every 60 s (`AccuracySec=5s`)
    - `hyprland-session-save-on-exit.service` — saves when the user session
      stops; the Caelestia hook also saves synchronously on `hyprland.shutdown`
+   - `hyprland-session-restore.service` — restores the session on
+     `graphical-session.target`; **installed but not enabled** (see
+     [Without Caelestia](#without-caelestia) for hookless setups)
 
 4. **Creates the user config — only if it does not exist** —
    `~/.config/hyprland-session-manager/config.json` from
@@ -169,6 +172,22 @@ setup.
 This appends the same `dofile(...)` loader the Caelestia hook uses to
 `~/.config/hypr/hyprland.lua` (under a marker comment, idempotent, your
 config is never modified). `uninstall.sh` removes exactly those two lines.
+
+### No hook at all (systemd only)
+
+The installer also drops in `hyprland-session-restore.service`
+(`WantedBy=graphical-session.target`) but does not enable it — enabling it
+on top of a lua hook would restore twice. On a hookless setup:
+
+```sh
+systemctl --user enable hyprland-session-restore.service
+```
+
+and make sure something starts `graphical-session.target` when Hyprland
+comes up (e.g. `exec-once = systemctl --user start graphical-session.target`
+in your Hyprland config). The unit derives `HYPRLAND_INSTANCE_SIGNATURE`
+from the socket in `$XDG_RUNTIME_DIR/hypr/` itself, imports the session
+environment for the autosave timer, and runs `restore`.
 
 ### Other setups (custom autostart)
 
@@ -326,8 +345,9 @@ Everything the manager does is logged to
 ./uninstall.sh --keep-data  # remove only program files, units and the hook
 ```
 
-Always removed: the timer and service units (the timer is stopped and
-disabled first), `~/.local/share/hyprland-session-manager`, and the two hook
+Always removed: the timer and service units, including the restore unit
+(the timer is stopped and disabled first),
+`~/.local/share/hyprland-session-manager`, and the two hook
 lines in `hypr-user.lua` (the file itself is deleted only if the installer
 created it and nothing else is left in it). The same two lines are removed
 from `~/.config/hypr/hyprland.lua` when it was added via `--hyprland-hook`.
@@ -362,7 +382,7 @@ Kept unless you agree (interactive) or pass `--purge`:
 ├── config.example.json            user config template
 ├── src/session_manager.py         the manager (Python, stdlib only)
 ├── caelestia/session-manager.lua  Caelestia hook, loaded via hypr-user.lua
-├── systemd/                       user service + timer
+├── systemd/                       save service + timer, restore service
 └── tests/smoke.sh                 install/uninstall smoke test (used by CI)
 ```
 

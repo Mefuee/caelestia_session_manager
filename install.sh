@@ -144,6 +144,10 @@ else
         "$UNITS_DIR/hyprland-session-save.timer"
     install -Dm 644 "$REPO_DIR/systemd/hyprland-session-save-on-exit.service" \
         "$UNITS_DIR/hyprland-session-save-on-exit.service"
+    # Installed but not enabled: enabling it on top of a lua hook would
+    # restore twice. Hookless setups enable it manually (see README).
+    install -Dm 644 "$REPO_DIR/systemd/hyprland-session-restore.service" \
+        "$UNITS_DIR/hyprland-session-restore.service"
 fi
 
 # ── 4. User configuration (never overwritten) ────────────────────────────
@@ -222,6 +226,7 @@ Layout:
   user config     $CONF_DIR/config.json
   systemd units   $UNITS_DIR/hyprland-session-save.service + .timer
   shutdown save   $UNITS_DIR/hyprland-session-save-on-exit.service
+  restore unit    $UNITS_DIR/hyprland-session-restore.service (not enabled)
   caelestia hook  $CAELESTIA_HOOK
   hyprland hook   $HYPRLAND_HOOK (only with --hyprland-hook)
   session state   ~/.local/state/hyprland-session-manager/session.json
@@ -231,6 +236,8 @@ Next steps:
   * Log into Hyprland — Caelestia (or the --hyprland-hook line) loads the
     hook and restores the session.
   * Check the timer:  systemctl --user list-timers hyprland-session-save.timer
+  * Hookless setup?   systemctl --user enable hyprland-session-restore.service
+    and start graphical-session.target from your Hyprland config.
   * Snapshot manually: $DATA_DIR/src/session_manager.py save
   * Tune $CONF_DIR/config.json — see README.md for the full reference.
 EOF

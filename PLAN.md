@@ -25,8 +25,12 @@
       `~/.config/hypr/hyprland.lua` под маркером (тот же паттерн, что у caelestia-хука);
       `uninstall.sh` симметрично вырезает эти две строки (файл удаляется, если его
       создал установщик и другого контента нет)
-- [ ] 2b. Новый `systemd/hyprland-session-restore.service` (`WantedBy=graphical-session.target`):
-      `import-environment` + `restore`
+- [x] 2b. Новый `systemd/hyprland-session-restore.service` (`WantedBy=graphical-session.target`):
+      `import-environment` + `restore`. Устанавливается, но НЕ включается (вместе с lua-хуком
+      дал бы двойной restore); ExecStart сам выводит `HYPRLAND_INSTANCE_SIGNATURE` из сокета в
+      `$XDG_RUNTIME_DIR/hypr/` (в user-менеджере его нет), потом `import-environment` (чтобы
+      таймер дотянулся до Hyprland) и `restore` (сам ждёт Hyprland через `wait_for_hyprland`).
+      install.sh/uninstall.sh/smoke.sh/README обновлены
 - [x] 2c. Раздел README «bare Hyprland» (`--hyprland-hook` как основной путь,
       ручной рецепт — для прочих сетапов); шаг 5b, опции и «Uninstallation»
 - [x] 2d. Обновить `tests/smoke.sh` под новый флаг (в коммите 2a: дефолтная установка не
