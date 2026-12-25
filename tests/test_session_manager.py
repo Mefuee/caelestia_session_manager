@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -508,6 +509,76 @@ class ConfigCoercionTests(unittest.TestCase):
         self.assertIn("parallel_launch", stderr.getvalue())
 
 
+class DesktopIndexCacheTests(unittest.TestCase):
+    """Пункт 4a: дисковый кэш .desktop-индекса с инвалидацией по mtime и TTL."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.cache_dir = self.root / "cache"
+        self.apps = self.root / "apps"
+        self.apps.mkdir()
+        self.write_desktop("foo.desktop", "Exec=/usr/bin/foo\nStartupWMClass=Bar\n")
+        patcher = mock.patch.multiple(
+            session_manager,
+            CACHE_DIR=str(self.cache_dir),
+            desktop_file_dirs=lambda: [str(self.apps)],
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+    def write_desktop(self, name, body):
+        (self.apps / name).write_text("[Desktop Entry]\n" + body, encoding="utf-8")
+
+    def touch(self, name, offset=5):
+        # Гарантированно меняем mtime, даже если запись попала в тот же такт.
+        stamp = time.time() + offset
+        os.utime(self.apps / name, (stamp, stamp))
+
+    def test_cache_hit_skips_rebuild(self):
+        first = session_manager.get_desktop_index()
+        self.assertEqual(first["foo"], "/usr/bin/foo")
+        # StartupWMClass кладётся в индекс в нижнем регистре.
+        self.assertEqual(first["bar"], "/usr/bin/foo")
+        self.assertTrue((self.cache_dir / "desktop-index.json").is_file())
+        with mock.patch.object(session_manager, "build_desktop_index") as rebuild:
+            second = session_manager.get_desktop_index()
+        rebuild.assert_not_called()
+        self.assertEqual(second, first)
+
+    def test_changed_desktop_file_invalidates_cache(self):
+        session_manager.get_desktop_index()
+        self.write_desktop("foo.desktop", "Exec=/usr/bin/foo-new\n")
+        self.touch("foo.desktop")
+        index = session_manager.get_desktop_index()
+        self.assertEqual(index["foo"], "/usr/bin/foo-new")
+
+    def test_new_desktop_file_invalidates_cache(self):
+        session_manager.get_desktop_index()
+        self.write_desktop("bar.desktop", "Exec=/usr/bin/bar\n")
+        self.touch("bar.desktop")
+        index = session_manager.get_desktop_index()
+        self.assertEqual(index["bar"], "/usr/bin/bar")
+
+    def test_expired_ttl_rebuilds(self):
+        session_manager.get_desktop_index()
+        with mock.patch.object(session_manager, "DESKTOP_INDEX_TTL", -1), \
+                mock.patch.object(session_manager, "build_desktop_index",
+                                  wraps=session_manager.build_desktop_index) as rebuild:
+            session_manager.get_desktop_index()
+        rebuild.assert_called_once()
+
+    def test_corrupt_cache_rebuilds(self):
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        (self.cache_dir / "desktop-index.json").write_text("{не json", encoding="utf-8")
+        with mock.patch.object(session_manager, "build_desktop_index",
+                               wraps=session_manager.build_desktop_index) as rebuild:
+            index = session_manager.get_desktop_index()
+        rebuild.assert_called_once()
+        self.assertEqual(index["foo"], "/usr/bin/foo")
+
+
 class StartupWaitTest(unittest.TestCase):
     """wait_for_hyprland(): poll готовности вместо фиксированного sleep."""
 
@@ -574,7 +645,7 @@ class SaveTests(unittest.TestCase):
                     mock.patch.object(session_manager, "get_clients", return_value=clients), \
                     mock.patch.object(session_manager, "get_workspaces", return_value=workspaces), \
                     mock.patch.object(session_manager, "get_monitors", return_value=monitors), \
-                    mock.patch.object(session_manager, "build_desktop_index", return_value={}), \
+                    mock.patch.object(session_manager, "get_desktop_index", return_value={}), \
                     mock.patch.object(session_manager, "resolve_cmd", side_effect=lambda c, _: c["class"]), \
                     mock.patch.object(session_manager, "log", lambda _: None):
                 session_manager.save_session()

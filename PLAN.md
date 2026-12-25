@@ -33,7 +33,11 @@
       логировать возраст снимка при restore; тесты v1/v2
 
 ## Фаза 4 — скорость восстановления
-- [ ] 4a. Ленивый `.desktop`-индекс с дисковым кэшем в `CACHE_DIR` (инвалидация по TTL/mtime)
+- [x] 4a. Ленивый `.desktop`-индекс с дисковым кэшем в `CACHE_DIR` (инвалидация по TTL/mtime):
+      `desktop-index.json` (`{built_at, dirs, index}`), отпечаток — `{каталог: {файл: mtime}}`;
+      кэш валиден, если возраст < `DESKTOP_INDEX_TTL` (24 ч) и отпечаток каталогов совпал;
+      запись атомарная (tmp + `os.replace`), ошибки записи игнорируются; `save_session`
+      использует `get_desktop_index()`; тесты `DesktopIndexCacheTests`
 - [x] 4b. Параллельный запуск окон с общим дедлайном ожидания (флаг `parallel_launch`,
       включён по умолчанию): все `exec_cmd` отправляются пачкой (`dispatch_launch`),
       окна ожидаются одним poll-циклом `wait_for_launches` с общим `RESTORE_TIMEOUT`

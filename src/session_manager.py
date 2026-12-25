@@ -144,6 +144,8 @@ RESTORE_LAYOUT = CONFIG["restore_layout"]
 RESTORE_BROWSER_SESSIONS = CONFIG["restore_browser_sessions"]
 OPAQUE_TERMINAL_COMMANDS = CONFIG["opaque_terminal_commands"]
 PARALLEL_LAUNCH = CONFIG["parallel_launch"]
+# Максимальный возраст дискового кэша .desktop-индекса в секундах.
+DESKTOP_INDEX_TTL = 24 * 3600
 BROWSER_SESSION_ARGS = {
     "chromium": "--restore-last-session",
     "google-chrome": "--restore-last-session",
@@ -612,6 +614,59 @@ def build_desktop_index():
     return index
 
 
+def desktop_dir_snapshot():
+    """{каталог: {имя_файла: mtime}} для всех .desktop-файлов — отпечаток состояния."""
+    snapshot = {}
+    for d in desktop_file_dirs():
+        files = {}
+        for path in glob.glob(os.path.join(d, "*.desktop")):
+            try:
+                files[os.path.basename(path)] = os.path.getmtime(path)
+            except OSError:
+                continue
+        snapshot[d] = files
+    return snapshot
+
+
+def load_desktop_index():
+    """Индекс из дискового кэша или None, если кэш отсутствует/протух/несовпадает."""
+    try:
+        with open(os.path.join(CACHE_DIR, "desktop-index.json"), encoding="utf-8") as f:
+            cache = json.load(f)
+        if not isinstance(cache, dict) or not isinstance(cache.get("index"), dict):
+            return None
+        if time.time() - cache.get("built_at", 0) > DESKTOP_INDEX_TTL:
+            return None
+        if cache.get("dirs") != desktop_dir_snapshot():
+            return None
+        return cache["index"]
+    except (OSError, ValueError):
+        return None
+
+
+def save_desktop_index(index):
+    """Лучше не писать кэш, чем упасть: любая ошибка OSError игнорируется."""
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        cache = {"built_at": time.time(), "dirs": desktop_dir_snapshot(), "index": index}
+        path = os.path.join(CACHE_DIR, "desktop-index.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def get_desktop_index():
+    """Ленивый индекс: свежий кэш, иначе пересборка с обновлением кэша."""
+    index = load_desktop_index()
+    if index is None:
+        index = build_desktop_index()
+        save_desktop_index(index)
+    return index
+
+
 def cmdline_of(pid):
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
@@ -780,7 +835,7 @@ def get_cwd(pid):
 # ───────────────────────── Сохранение ─────────────────────────
 
 def save_session():
-    index = build_desktop_index()
+    index = get_desktop_index()
     monitors = {m.get("id"): m.get("name") for m in get_monitors()}
     layouts = {}
     for ws in get_workspaces():
