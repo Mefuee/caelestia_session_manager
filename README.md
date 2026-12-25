@@ -133,12 +133,18 @@ Step by step:
    The rest of `hypr-user.lua` is never modified, and `uninstall.sh` removes
    exactly these two lines.
 
+5b. **Hyprland hook — opt-in, `--hyprland-hook`.** For bare Hyprland (no
+   Caelestia) the same two lines are appended to
+   `~/.config/hypr/hyprland.lua` (created if missing). Idempotent; user
+   content is never modified; `uninstall.sh` removes exactly these two
+   lines again.
+
 6. **Enables the timer** (`systemctl --user daemon-reload && systemctl
    --user enable --now hyprland-session-save.timer`). If the user manager
    is unreachable (installing from a TTY), the installer prints the command
    to run after your next login.
 
-Options: `--force`, `--no-caelestia`, `--no-systemd`, `--help`.
+Options: `--force`, `--no-caelestia`, `--no-systemd`, `--hyprland-hook`, `--help`.
 
 ### Runtime file locations (XDG)
 
@@ -152,14 +158,21 @@ Options: `--force`, `--no-caelestia`, `--no-systemd`, `--help`.
 ## Without Caelestia
 
 The Python core only talks to `hyprctl`, so it works on any Hyprland 0.55+
-setup:
+setup.
+
+### Bare Hyprland with `hyprland.lua`
 
 ```sh
-./install.sh --no-caelestia
+./install.sh --hyprland-hook
 ```
 
-Then wire the restore into your own autostart — run, once Hyprland is up,
-the same command the Caelestia hook runs:
+This appends the same `dofile(...)` loader the Caelestia hook uses to
+`~/.config/hypr/hyprland.lua` (under a marker comment, idempotent, your
+config is never modified). `uninstall.sh` removes exactly those two lines.
+
+### Other setups (custom autostart)
+
+Run, once Hyprland is up, the same command the hook runs:
 
 ```sh
 systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
@@ -302,7 +315,7 @@ Everything the manager does is logged to
 | An app is not restored | the log for `Не удалось определить команду запуска` → add its class to `launch_commands` |
 | Windows land on wrong workspaces | raise `settle_seconds`; slow-loading apps need a bigger `restore_timeout` |
 | Special workspace layout looks wrong | keep `refresh_special` enabled |
-| Nothing is saved | `systemctl --user list-timers hyprland-session-save.timer`; is `HYPRLAND_INSTANCE_SIGNATURE` imported (did you log in through the Caelestia hook)? |
+| Nothing is saved | `systemctl --user list-timers hyprland-session-save.timer`; is `HYPRLAND_INSTANCE_SIGNATURE` imported (did you log in through the Caelestia or `--hyprland-hook` hook)? |
 | Terminal reopens in `$HOME` | the shell child of the terminal could not be found in `/proc` |
 
 ## Uninstallation
@@ -316,7 +329,8 @@ Everything the manager does is logged to
 Always removed: the timer and service units (the timer is stopped and
 disabled first), `~/.local/share/hyprland-session-manager`, and the two hook
 lines in `hypr-user.lua` (the file itself is deleted only if the installer
-created it and nothing else is left in it).
+created it and nothing else is left in it). The same two lines are removed
+from `~/.config/hypr/hyprland.lua` when it was added via `--hyprland-hook`.
 
 Kept unless you agree (interactive) or pass `--purge`:
 `~/.config/hyprland-session-manager` (config),

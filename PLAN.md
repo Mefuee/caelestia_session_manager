@@ -27,7 +27,8 @@
       создал установщик и другого контента нет)
 - [ ] 2b. Новый `systemd/hyprland-session-restore.service` (`WantedBy=graphical-session.target`):
       `import-environment` + `restore`
-- [ ] 2c. Раздел README «bare Hyprland» с рецептом `exec-once`
+- [x] 2c. Раздел README «bare Hyprland» (`--hyprland-hook` как основной путь,
+      ручной рецепт — для прочих сетапов); шаг 5b, опции и «Uninstallation»
 - [x] 2d. Обновить `tests/smoke.sh` под новый флаг (в коммите 2a: дефолтная установка не
       трогает `hyprland.lua`, повторный запуск без дублей, чистое удаление при uninstall)
 
