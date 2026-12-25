@@ -77,6 +77,18 @@ grep -qF 'print("mine")' "$HOOK"              # user lua preserved
 [ "$(grep -cF "$LOADER" "$HOOK")" -eq 1 ]     # hook added exactly once
 echo "user files intact, no duplicates"
 
+step "hyprland hook: opt-in flag, idempotent, never overwrites user config"
+HL_HOOK="$TEST_HOME/.config/hypr/hyprland.lua"
+[ ! -e "$HL_HOOK" ]                                  # default install must not touch it
+mkdir -p -- "$(dirname -- "$HL_HOOK")"
+printf -- '-- my hyprland config\n' > "$HL_HOOK"
+ "$REPO_DIR/install.sh" --hyprland-hook
+grep -qF 'my hyprland config' "$HL_HOOK"             # user config preserved
+[ "$(grep -cF "$LOADER" "$HL_HOOK")" -eq 1 ]         # hook added exactly once
+ "$REPO_DIR/install.sh" --hyprland-hook              # second run: no duplicates
+[ "$(grep -cF "$LOADER" "$HL_HOOK")" -eq 1 ]
+echo "hyprland hook ok"
+
 step "final uninstall (--purge) with user lua kept"
 
  "$REPO_DIR/uninstall.sh" --purge
@@ -84,6 +96,11 @@ step "final uninstall (--purge) with user lua kept"
 grep -qF 'print("mine")' "$HOOK"
 if grep -qF "$LOADER" "$HOOK"; then           # our lines must be gone
     echo "FAIL: loader line still present in $HOOK" >&2
+    exit 1
+fi
+grep -qF 'my hyprland config' "$HL_HOOK"      # user lua preserved
+if grep -qF "$LOADER" "$HL_HOOK"; then        # our lines must be gone
+    echo "FAIL: loader line still present in $HL_HOOK" >&2
     exit 1
 fi
 [ ! -e "$TEST_HOME/.local/state/hyprland-session-manager" ]

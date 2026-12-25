@@ -7,7 +7,7 @@
 # so the installer is idempotent — safe to run again (e.g. after a git pull).
 #
 # Usage:
-#   ./install.sh [--force] [--no-caelestia] [--no-systemd] [-h|--help]
+#   ./install.sh [--force] [--no-caelestia] [--no-systemd] [--hyprland-hook] [-h|--help]
 
 set -euo pipefail
 
@@ -18,6 +18,7 @@ DATA_DIR="$HOME/.local/share/hyprland-session-manager"    # script + lua loader
 CONF_DIR="$HOME/.config/hyprland-session-manager"         # user config
 UNITS_DIR="$HOME/.config/systemd/user"                    # systemd user units
 CAELESTIA_HOOK="$HOME/.config/caelestia/hypr-user.lua"    # Caelestia user hook
+HYPRLAND_HOOK="$HOME/.config/hypr/hyprland.lua"           # bare Hyprland config (opt-in)
 LOADER_LINE='dofile(os.getenv("HOME") .. "/.local/share/hyprland-session-manager/config/session-manager.lua")'
 HOOK_MARKER='-- hyprland-session-manager (added by install.sh)'
 
@@ -37,10 +38,12 @@ usage() {
 Usage: ./install.sh [options]
 
 Options:
-  --force         continue even if the python3 version check fails (testing)
-  --no-caelestia  do not touch ~/.config/caelestia/hypr-user.lua
-  --no-systemd    do not install or enable the systemd user units
-  -h, --help      show this help
+  --force          continue even if the python3 version check fails (testing)
+  --no-caelestia   do not touch ~/.config/caelestia/hypr-user.lua
+  --no-systemd     do not install or enable the systemd user units
+  --hyprland-hook  append the loader line to ~/.config/hypr/hyprland.lua
+                   (opt-in; for bare Hyprland without Caelestia)
+  -h, --help       show this help
 
 What it does (in order):
   1. checks dependencies (python3 >= 3.8 required, others are warnings)
@@ -49,7 +52,9 @@ What it does (in order):
   4. creates ~/.config/hyprland-session-manager/config.json only if missing
   5. appends the loader line to ~/.config/caelestia/hypr-user.lua only if
      it is not there yet (the rest of the file is never modified)
-  6. reloads systemd and enables the autosave timer
+  6. with --hyprland-hook: appends the same loader line to
+     ~/.config/hypr/hyprland.lua (idempotent, never overwritten)
+  7. reloads systemd and enables the autosave timer
 
 User files are never overwritten: running this script twice is safe.
 EOF
@@ -58,11 +63,13 @@ EOF
 FORCE=0
 SKIP_CAELESTIA=0
 SKIP_SYSTEMD=0
+ADD_HYPRLAND_HOOK=0
 while [ $# -gt 0 ]; do
     case $1 in
         --force) FORCE=1 ;;
         --no-caelestia) SKIP_CAELESTIA=1 ;;
         --no-systemd) SKIP_SYSTEMD=1 ;;
+        --hyprland-hook) ADD_HYPRLAND_HOOK=1 ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1 (see --help)" ;;
     esac
@@ -172,6 +179,25 @@ else
     fi
 fi
 
+# ── 5b. Hyprland hook (opt-in, added, never overwritten) ─────────────────
+if [ "$ADD_HYPRLAND_HOOK" -eq 1 ]; then
+    if [ ! -d "$(dirname -- "$HYPRLAND_HOOK")" ]; then
+        warn "~/.config/hypr does not exist yet"
+        warn "the hook will be created now and picked up on the next Hyprland start"
+    fi
+    if [ -f "$HYPRLAND_HOOK" ] && grep -qF -- "$LOADER_LINE" "$HYPRLAND_HOOK"; then
+        ok "hook already present in $HYPRLAND_HOOK"
+    else
+        mkdir -p -- "$(dirname -- "$HYPRLAND_HOOK")"
+        # Make sure the file ends with a newline before appending to it.
+        if [ -s "$HYPRLAND_HOOK" ] && [ -n "$(tail -c 1 "$HYPRLAND_HOOK")" ]; then
+            printf '\n' >> "$HYPRLAND_HOOK"
+        fi
+        printf '%s\n%s\n' "$HOOK_MARKER" "$LOADER_LINE" >> "$HYPRLAND_HOOK"
+        ok "hook added to $HYPRLAND_HOOK"
+    fi
+fi
+
 # ── 6. Enable the autosave timer ─────────────────────────────────────────
 if [ "$SKIP_SYSTEMD" -eq 1 ]; then
     :
@@ -197,11 +223,13 @@ Layout:
   systemd units   $UNITS_DIR/hyprland-session-save.service + .timer
   shutdown save   $UNITS_DIR/hyprland-session-save-on-exit.service
   caelestia hook  $CAELESTIA_HOOK
+  hyprland hook   $HYPRLAND_HOOK (only with --hyprland-hook)
   session state   ~/.local/state/hyprland-session-manager/session.json
   log             ~/.cache/hyprland-session-manager/session-manager.log
 
 Next steps:
-  * Log into Hyprland — Caelestia loads the hook and restores the session.
+  * Log into Hyprland — Caelestia (or the --hyprland-hook line) loads the
+    hook and restores the session.
   * Check the timer:  systemctl --user list-timers hyprland-session-save.timer
   * Snapshot manually: $DATA_DIR/src/session_manager.py save
   * Tune $CONF_DIR/config.json — see README.md for the full reference.

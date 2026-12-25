@@ -18,6 +18,7 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hyprland-session-manager"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/hyprland-session-manager"
 UNITS_DIR="$HOME/.config/systemd/user"
 CAELESTIA_HOOK="$HOME/.config/caelestia/hypr-user.lua"
+HYPRLAND_HOOK="$HOME/.config/hypr/hyprland.lua"
 LOADER_LINE='dofile(os.getenv("HOME") .. "/.local/share/hyprland-session-manager/config/session-manager.lua")'
 HOOK_MARKER='-- hyprland-session-manager (added by install.sh)'
 
@@ -47,6 +48,9 @@ Always removed:
   * the two hook lines in ~/.config/caelestia/hypr-user.lua
     (the file itself is deleted only if the installer created it and
     nothing else is left in it)
+  * the same two hook lines in ~/.config/hypr/hyprland.lua when
+    install.sh was run with --hyprland-hook (the file itself is deleted
+    only if the installer created it and nothing else is left in it)
 
 Kept unless you agree or pass --purge:
   * ~/.config/hyprland-session-manager      (user config)
@@ -113,6 +117,23 @@ if [ -f "$CAELESTIA_HOOK" ] && grep -qF -- "$LOADER_LINE" "$CAELESTIA_HOOK"; the
     fi
     rm -f -- "$tmp"
     rmdir -- "$(dirname -- "$CAELESTIA_HOOK")" 2>/dev/null || true
+fi
+
+# ── 3b. Hyprland hook (opt-in, added by install.sh --hyprland-hook) ──────
+if [ -f "$HYPRLAND_HOOK" ] && grep -qF -- "$LOADER_LINE" "$HYPRLAND_HOOK"; then
+    tmp="$(mktemp)"
+    # Remove exactly the two lines install.sh added, nothing else.
+    grep -vF -e "$HOOK_MARKER" -e "$LOADER_LINE" -- "$HYPRLAND_HOOK" > "$tmp" || true
+    if grep -q '[^[:space:]]' "$tmp"; then
+        # cat > keeps the original permissions, unlike mv from mktemp
+        cat -- "$tmp" > "$HYPRLAND_HOOK"
+        ok "hook lines removed from $HYPRLAND_HOOK"
+    else
+        # The file consisted only of our lines — the installer created it.
+        rm -f -- "$HYPRLAND_HOOK"
+        ok "removed $HYPRLAND_HOOK (it was created by the installer)"
+    fi
+    rm -f -- "$tmp"
 fi
 
 # ── 4. User config and session data ──────────────────────────────────────

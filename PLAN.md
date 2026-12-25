@@ -21,12 +21,15 @@
       `trim_log()`; тесты записи и ротации
 
 ## Фаза 2 — bare Hyprland first-class
-- [ ] 2a. `install.sh --hyprland-hook`: идемпотентная дописывающая строка `dofile(...)` в
-      `~/.config/hypr/hyprland.lua` под маркером (тот же паттерн, что у caelestia-хука)
+- [x] 2a. `install.sh --hyprland-hook`: идемпотентная дописывающая строка `dofile(...)` в
+      `~/.config/hypr/hyprland.lua` под маркером (тот же паттерн, что у caelestia-хука);
+      `uninstall.sh` симметрично вырезает эти две строки (файл удаляется, если его
+      создал установщик и другого контента нет)
 - [ ] 2b. Новый `systemd/hyprland-session-restore.service` (`WantedBy=graphical-session.target`):
       `import-environment` + `restore`
 - [ ] 2c. Раздел README «bare Hyprland» с рецептом `exec-once`
-- [ ] 2d. Обновить `tests/smoke.sh` под новый флаг
+- [x] 2d. Обновить `tests/smoke.sh` под новый флаг (в коммите 2a: дефолтная установка не
+      трогает `hyprland.lua`, повторный запуск без дублей, чистое удаление при uninstall)
 
 ## Фаза 3 — формат session.json v2
 - [x] 3a. `{"version": 2, "saved_at": <epoch>, "windows": [...]}` с обратной совместимостью v1;
