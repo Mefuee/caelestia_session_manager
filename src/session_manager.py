@@ -1039,10 +1039,12 @@ def correct_internal_ratios(plan, addresses, clients=None):
     """Подгоняет внутренние пропорции сплитов.
 
     clients — необязательный снимок get_clients(); если не передан,
-    каждый проход заново опрашивает Hyprland."""
+    каждый проход заново опрашивает Hyprland. Возвращает последний свежий
+    снимок (или None, если состояние после ресайза не перечитывалось),
+    чтобы вызывающий мог переиспользовать его без лишнего hyprctl-вызова."""
     steps = plan["pixel_ratios"]
     if not steps:
-        return
+        return None
     last_delta = {}
     for _ in range(min(len(steps) + 2, LAYOUT_MAX_ITERATIONS)):
         if clients is None:
@@ -1073,10 +1075,12 @@ def correct_internal_ratios(plan, addresses, clients=None):
             dispatched = True
             break
         if not out_of_tolerance or not dispatched:
-            return
+            # В этом проходе ресайзов не было — снимок ещё свежий.
+            return clients
         # Снимок устарел после resize — перечитываем состояние.
         clients = None
         time.sleep(LAYOUT_POLL)
+    return None
 
 
 def converge_tiled_sizes(session, plan, addresses, clients=None):
@@ -1127,10 +1131,13 @@ def apply_layout_ratios(session, plans, addresses):
             addr = addresses[step["index"]]
             focus_window(addr)
             layout_message(f"splitratio {step['ratio'] * 2:.6f} exact")
-        correct_internal_ratios(plan, addresses)
-        # Один снимок окон на оба прохода сходимости: если размеры уже
-        # в допуске, converge_tiled_sizes не тратит ни одного hyprctl.
-        clients = {c.get("address"): c for c in get_clients()}
+        # correct_internal_ratios возвращает прочитанный им снимок; если после
+        # ресайзов состояние устарело и не перечитывалось — читаем заново.
+        # converge_tiled_sizes затем переиспользует тот же снимок: если
+        # размеры уже в допуске, он не тратит ни одного hyprctl.
+        clients = correct_internal_ratios(plan, addresses)
+        if clients is None:
+            clients = {c.get("address"): c for c in get_clients()}
         converge_tiled_sizes(session, plan, addresses, clients=clients)
 
 

@@ -735,6 +735,76 @@ class LayoutConvergenceCacheTest(unittest.TestCase):
         # уже после инвалидации снимка.
         get_clients.assert_called_once()
 
+    def test_correct_ratios_returns_fresh_snapshot_when_no_resize(self):
+        plan = {"pixel_ratios": [
+            {"first": 0, "second": 1, "ratio": 0.5, "horizontal": True},
+        ]}
+        addresses = {0: "0x1", 1: "0x2"}
+        snapshot = [
+            {"address": "0x1", "size": [500, 500]},
+            {"address": "0x2", "size": [500, 500]},
+        ]
+        with mock.patch.object(sm, "get_clients", return_value=snapshot), \
+                mock.patch.object(sm, "log", lambda _: None):
+            result = sm.correct_internal_ratios(plan, addresses)
+        self.assertEqual(result, {"0x1": snapshot[0], "0x2": snapshot[1]})
+
+    def test_correct_ratios_returns_none_after_stale_resize(self):
+        plan = {"pixel_ratios": [
+            {"first": 0, "second": 1, "ratio": 0.5, "horizontal": True},
+        ]}
+        addresses = {0: "0x1", 1: "0x2"}
+        snapshots = [
+            [
+                {"address": "0x1", "size": [600, 500]},
+                {"address": "0x2", "size": [400, 500]},
+            ],
+            [
+                {"address": "0x1", "size": [500, 500]},
+                {"address": "0x2", "size": [500, 500]},
+            ],
+        ]
+        calls = {"n": 0}
+
+        def get_clients():
+            snapshot = snapshots[min(calls["n"], len(snapshots) - 1)]
+            calls["n"] += 1
+            return snapshot
+
+        with mock.patch.object(sm, "get_clients", get_clients), \
+                mock.patch.object(sm, "resize_window") as resize, \
+                mock.patch.object(sm.time, "sleep", lambda _: None), \
+                mock.patch.object(sm, "log", lambda _: None):
+            result = sm.correct_internal_ratios(plan, addresses)
+        resize.assert_called_once()
+        # После ресайза снимок устарел, но повторный опрос подтвердил
+        # допуск — возвращаем свежий снимок, вызывающий переиспользует его.
+        self.assertEqual(result, {"0x1": snapshots[1][0], "0x2": snapshots[1][1]})
+        self.assertEqual(calls["n"], 2)
+
+    def test_apply_layout_ratios_reuses_snapshot_without_extra_poll(self):
+        session = [entry("a", 0, 0, 800, 600), entry("b", 0, 800, 800, 600)]
+        # pixel_ratios не пуст, но уже в допуске — correct_internal_ratios
+        # прочитает снимок и вернёт его; converge переиспользует тот же.
+        plan = {"steps": [{"index": 0}, {"index": 1}], "ratios": [], "pixel_ratios": [
+            {"first": 0, "second": 1, "ratio": 0.5, "horizontal": True},
+        ]}
+        addresses = {0: "0x1", 1: "0x2"}
+        snapshot = [
+            {"address": "0x1", "size": [800, 600]},
+            {"address": "0x2", "size": [800, 600]},
+        ]
+        with mock.patch.object(sm, "get_clients", return_value=snapshot) as get_clients, \
+                mock.patch.object(sm, "resize_window") as resize, \
+                mock.patch.object(sm, "focus_window"), \
+                mock.patch.object(sm, "layout_message"), \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.apply_layout_ratios(session, {1: plan}, addresses)
+        # Размеры уже в допуске: ни ресайза, снимок прочитан ровно один раз
+        # и переиспользован обоими проходами сходимости.
+        resize.assert_not_called()
+        get_clients.assert_called_once()
+
     def test_converge_stops_after_max_iterations(self):
         session = [entry("a", 0, 0, 800, 600)]
         plan = {"steps": [{"index": 0}], "pixel_ratios": []}

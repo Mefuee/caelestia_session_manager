@@ -42,8 +42,11 @@
       `apply_layout_ratios` (`9cc70f1`)
 - [x] 4e. Убрать фиксированный `time.sleep(STARTUP_DELAY)` в начале restore: ждать готовности
       Hyprland poll-ом (`monitors` непустой) с дедлайном; тесты
-- [ ] 4f. Проброс единственного снимка `clients` в `verify_placement` / `launch_and_wait` /
-      `settle_and_recover` / `save_session` вместо повторных `get_clients()`
+- [x] 4f. Снимок `clients` переиспользуется между `correct_internal_ratios` и
+      `converge_tiled_sizes` в `apply_layout_ratios` (`correct_internal_ratios`
+      возвращает использованный снимок); poll-циклы (`verify_placement`,
+      `launch_and_wait`, `settle_and_recover`) намеренно опрашивают заново —
+      им нужны свежие данные; тесты
 
 ## Фаза 5 — добор
 - [ ] 5a. CLI-команда `status`
