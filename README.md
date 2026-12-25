@@ -188,6 +188,7 @@ to defaults, and a missing file is fine too.
 | `restore_layout` | bool | `true` | reconstruct tiled layouts on `dwindle` workspaces; disable to use default placement |
 | `restore_browser_sessions` | bool | `true` | configure Firefox/Zen profile preferences and add Chromium's `--restore-last-session` |
 | `opaque_terminal_commands` | bool | `true` | launch foot with an opaque, unblurred background only when restoring a foreground command; plain shells keep their normal transparency |
+| `parallel_launch` | bool | `true` | launch all windows at once and wait for them with one shared `restore_timeout` deadline; disable to launch and place each window one by one |
 
 Merge semantics:
 

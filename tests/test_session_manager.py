@@ -1,5 +1,7 @@
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -375,6 +377,135 @@ class RestoreIntegrationTests(unittest.TestCase):
                     mock.patch.object(session_manager, "log", lambda _: None):
                 session_manager.restore_session()
         get_clients.assert_not_called()
+
+
+class ParallelLaunchTests(unittest.TestCase):
+    """Пункт 4b: параллельный запуск окон с общим дедлайном ожидания."""
+
+    SESSION = [
+        entry("a", 10, 10, 600, 1000, workspace=2),
+        entry("b", 610, 10, 400, 500, workspace=2),
+        entry("c", 610, 510, 400, 500, workspace=2),
+    ]
+
+    def setUp(self):
+        self.animations_patch = mock.patch.object(session_manager, "animations_enabled", return_value=False)
+        self.animations_patch.start()
+
+    def tearDown(self):
+        self.animations_patch.stop()
+
+    def run_restore(self, fake, parallel):
+        with tempfile.TemporaryDirectory() as directory:
+            session_file = Path(directory) / "session.json"
+            session_file.write_text(json.dumps(self.SESSION), encoding="utf-8")
+            patches = [
+                mock.patch.object(session_manager, "SESSION_FILE", str(session_file)),
+                mock.patch.object(session_manager, "get_clients", fake.get_clients),
+                mock.patch.object(session_manager, "get_workspaces", return_value=[]),
+                mock.patch.object(session_manager, "get_monitors", return_value=[{"name": "DP-1"}]),
+                mock.patch.object(session_manager, "get_active_workspace", side_effect=[{"id": 1}, {"id": 2}]),
+                mock.patch.object(session_manager, "get_active_window", side_effect=[{"address": "0xoriginal"}, {"address": "0xother"}]),
+                mock.patch.object(session_manager, "dispatch", fake.dispatch),
+                mock.patch.object(session_manager, "RESTORE_TIMEOUT", 1),
+                mock.patch.object(session_manager, "SETTLE_SECONDS", 0),
+                mock.patch.object(session_manager, "REFRESH_SPECIAL", False),
+                mock.patch.object(session_manager, "RESTORE_LAYOUT", True),
+                mock.patch.object(session_manager, "SINGLE_INSTANCE", set()),
+                mock.patch.object(session_manager, "PARALLEL_LAUNCH", parallel),
+                mock.patch.object(session_manager.time, "sleep", lambda _: None),
+                mock.patch.object(session_manager, "log", lambda _: None),
+            ]
+            for patch in patches:
+                patch.start()
+            try:
+                session_manager.restore_session()
+            finally:
+                for patch in reversed(patches):
+                    patch.stop()
+
+    @staticmethod
+    def positions(commands, marker):
+        return [i for i, cmd in enumerate(commands) if marker in cmd]
+
+    def test_parallel_mode_dispatches_all_launches_before_placement(self):
+        fake = FakeHyprland()
+        self.run_restore(fake, parallel=True)
+
+        self.assertEqual(fake.launched, ["a", "b", "c"])
+        exec_positions = self.positions(fake.commands, "hl.dsp.exec_cmd(")
+        move_positions = self.positions(fake.commands, "hl.dsp.window.move")
+        self.assertEqual(len(exec_positions), 3)
+        # Все три запуска отправлены до первой команды раскладки.
+        self.assertLess(max(exec_positions), min(move_positions))
+        # Итоговая раскладка та же, что в последовательном режиме.
+        self.assertEqual([c["workspace"]["id"] for c in fake.clients], [2, 2, 2])
+        self.assertEqual([c["size"] for c in fake.clients], [[600, 1000], [400, 500], [400, 500]])
+
+    def test_sequential_mode_places_window_before_next_launch(self):
+        fake = FakeHyprland()
+        self.run_restore(fake, parallel=False)
+
+        self.assertEqual(fake.launched, ["a", "b", "c"])
+        exec_positions = self.positions(fake.commands, "hl.dsp.exec_cmd(")
+        move_positions = self.positions(fake.commands, "hl.dsp.window.move")
+        # Второй запуск происходит только после размещения первого окна.
+        self.assertGreater(exec_positions[1], min(move_positions))
+        self.assertEqual([c["workspace"]["id"] for c in fake.clients], [2, 2, 2])
+        self.assertEqual([c["size"] for c in fake.clients], [[600, 1000], [400, 500], [400, 500]])
+
+    def test_wait_for_launches_matches_same_class_in_plan_order(self):
+        foot1 = {"address": "0x1", "class": "foot", "mapped": True}
+        foot2 = {"address": "0x2", "class": "foot", "mapped": True}
+        kitty = {"address": "0x3", "class": "kitty", "mapped": True}
+        pending = [(0, {"class": "foot"}), (1, {"class": "foot"}), (2, {"class": "kitty"})]
+        known = set()
+        with mock.patch.object(session_manager, "get_clients", side_effect=[[foot1], [foot1, foot2, kitty]]), \
+                mock.patch.object(session_manager, "RESTORE_TIMEOUT", 1), \
+                mock.patch.object(session_manager.time, "sleep", lambda _: None), \
+                mock.patch.object(session_manager, "log", lambda _: None):
+            found = session_manager.wait_for_launches(pending, known)
+        self.assertEqual(found[0]["address"], "0x1")
+        self.assertEqual(found[1]["address"], "0x2")
+        self.assertEqual(found[2]["address"], "0x3")
+        self.assertEqual(known, {"0x1", "0x2", "0x3"})
+
+    def test_wait_for_launches_times_out_for_missing_window(self):
+        pending = [(0, {"class": "ghost"})]
+        with mock.patch.object(session_manager, "get_clients", return_value=[]), \
+                mock.patch.object(session_manager, "RESTORE_TIMEOUT", 0), \
+                mock.patch.object(session_manager, "log") as log:
+            found = session_manager.wait_for_launches(pending, set())
+        self.assertEqual(found, {})
+        log.assert_any_call("Не дождался окна ghost за 0 с")
+
+
+class ConfigCoercionTests(unittest.TestCase):
+    """Приведение типов значений конфига в load_config."""
+
+    def test_load_config_coerces_bool_and_int_strings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_file = Path(directory) / "config.json"
+            config_file.write_text(json.dumps({
+                "parallel_launch": "no",
+                "restore_layout": "yes",
+                "restore_timeout": "30",
+            }), encoding="utf-8")
+            with mock.patch.object(session_manager, "CONFIG_FILE", str(config_file)):
+                config = session_manager.load_config()
+        self.assertIs(config["parallel_launch"], False)
+        self.assertIs(config["restore_layout"], True)
+        self.assertEqual(config["restore_timeout"], 30)
+
+    def test_load_config_rejects_non_bool_value(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_file = Path(directory) / "config.json"
+            config_file.write_text(json.dumps({"parallel_launch": "maybe"}), encoding="utf-8")
+            with mock.patch.object(session_manager, "CONFIG_FILE", str(config_file)), \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                config = session_manager.load_config()
+        self.assertIs(config["parallel_launch"], True)
+        self.assertIn("parallel_launch", stderr.getvalue())
 
 
 class StartupWaitTest(unittest.TestCase):

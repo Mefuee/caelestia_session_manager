@@ -67,6 +67,7 @@ DEFAULT_CONFIG = {
     "restore_layout": True,
     "restore_browser_sessions": True,
     "opaque_terminal_commands": True,
+    "parallel_launch": True,
 }
 
 
@@ -77,6 +78,25 @@ def as_int(value, name, fallback):
     except (TypeError, ValueError):
         print(f"Параметр {name}={value!r} не число — использую {fallback}.", file=sys.stderr)
         return fallback
+
+
+def as_bool(value, name, fallback):
+    """Булевы параметры конфига приводим к bool, при ошибке — дефолт.
+
+    В JSON это true/false, но пользователи иногда пишут "yes"/"no" или 0/1 —
+    принимаем частые написания, остальное считаем ошибкой и предупреждаем."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+    elif isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    print(f"Параметр {name}={value!r} не булев — использую {fallback}.", file=sys.stderr)
+    return fallback
 
 
 def load_config():
@@ -103,6 +123,10 @@ def load_config():
     # Числовые параметры могли прийти из JSON строками — приводим к норме.
     for key in ("restore_timeout", "startup_delay", "settle_seconds"):
         config[key] = as_int(config[key], key, DEFAULT_CONFIG[key])
+    # Булевые флаги тоже могли прийти строками или числами.
+    for key in ("refresh_special", "restore_layout", "restore_browser_sessions",
+                "opaque_terminal_commands", "parallel_launch"):
+        config[key] = as_bool(config[key], key, DEFAULT_CONFIG[key])
     return config
 
 
@@ -119,6 +143,7 @@ REFRESH_SPECIAL = CONFIG["refresh_special"]
 RESTORE_LAYOUT = CONFIG["restore_layout"]
 RESTORE_BROWSER_SESSIONS = CONFIG["restore_browser_sessions"]
 OPAQUE_TERMINAL_COMMANDS = CONFIG["opaque_terminal_commands"]
+PARALLEL_LAUNCH = CONFIG["parallel_launch"]
 BROWSER_SESSION_ARGS = {
     "chromium": "--restore-last-session",
     "google-chrome": "--restore-last-session",
@@ -964,16 +989,24 @@ def take_existing_window(item, existing):
     return best
 
 
-def launch_and_wait(item, known):
+def dispatch_launch(item):
+    """Отправляет команду запуска окна, не дожидаясь его появления.
+
+    Возвращает True, если команда отправлена. Используется в режиме
+    параллельного запуска, когда ожидание всех окон делает wait_for_launches."""
     cls = item["class"]
     cmd = build_cmd(item)
     if not cmd:
         log(f"Нет команды запуска для {cls}")
-        return None
+        return False
     log(f"Запуск {cmd}...")
-    if not dispatch(f"hl.dsp.exec_cmd({json.dumps(cmd)})"):
-        return None
+    return dispatch(f"hl.dsp.exec_cmd({json.dumps(cmd)})")
 
+
+def launch_and_wait(item, known):
+    if not dispatch_launch(item):
+        return None
+    cls = item["class"]
     deadline = time.monotonic() + RESTORE_TIMEOUT
     while time.monotonic() < deadline:
         for c in get_clients():
@@ -984,6 +1017,42 @@ def launch_and_wait(item, known):
         time.sleep(LAUNCH_POLL)
     log(f"Не дождался окна {cls} за {RESTORE_TIMEOUT} с")
     return None
+
+
+def wait_for_launches(pending, known):
+    """Ждёт появления всех параллельно запущенных окон одним общим poll-циклом.
+
+    pending — список пар (index, item); возвращает {index: client}. На всю
+    пачку даётся один дедлайн RESTORE_TIMEOUT: окна запускаются одновременно,
+    и медленное приложение не должно продлевать ожидание остальных. Окна
+    одного класса сопоставляются в порядке плана, каждый адрес расходуется
+    один раз."""
+    found = {}
+    remaining = list(pending)
+    deadline = time.monotonic() + RESTORE_TIMEOUT
+    while remaining and time.monotonic() < deadline:
+        clients = get_clients()
+        still_waiting = []
+        for index, item in remaining:
+            cls = item["class"]
+            match = next((
+                c for c in clients
+                if c.get("class") == cls
+                and c.get("address") not in known
+                and c.get("mapped", True)
+            ), None)
+            if match is None:
+                still_waiting.append((index, item))
+                continue
+            known.add(match["address"])
+            found[index] = match
+        if not still_waiting:
+            break
+        remaining = still_waiting
+        time.sleep(LAUNCH_POLL)
+    for index, item in remaining:
+        log(f"Не дождался окна {item['class']} за {RESTORE_TIMEOUT} с")
+    return found
 
 
 def bind_saved_monitors(session):
@@ -1214,6 +1283,9 @@ def restore_session_impl():
     addresses = {}
     steps = {}
     launched_single = set()
+    pending = []   # (index, item) — запущенные окна, ждём появления (параллельный режим)
+    resolved = {}  # index -> client, уже известные окна в параллельном режиме
+
     for index, step in ordered:
         item = session[index]
         cls = item["class"]
@@ -1223,13 +1295,33 @@ def restore_session_impl():
             if cls in SINGLE_INSTANCE and cls in launched_single:
                 log(f"{cls}: дополнительные окна не запускаются в режиме single-instance")
                 continue
+            if PARALLEL_LAUNCH:
+                if dispatch_launch(item):
+                    if cls in SINGLE_INSTANCE:
+                        launched_single.add(cls)
+                    pending.append((index, item))
+                continue
             c = launch_and_wait(item, known)
             if cls in SINGLE_INSTANCE:
                 launched_single.add(cls)
         if c is None:
             continue
+        if PARALLEL_LAUNCH:
+            # Раскладку откладываем до появления всех окон: якоря ссылаются на
+            # более ранние окна плана, а итоговый цикл по ordered сохраняет порядок.
+            resolved[index] = c
+            continue
         addresses[index] = c["address"]
         restore_window_item(item, c, step, addresses)
+
+    if PARALLEL_LAUNCH:
+        resolved.update(wait_for_launches(pending, known))
+        for index, step in ordered:
+            c = resolved.get(index)
+            if c is None:
+                continue
+            addresses[index] = c["address"]
+            restore_window_item(session[index], c, step, addresses)
 
     settle_and_recover(session, steps, addresses, known)
     apply_layout_ratios(session, plans, addresses)
