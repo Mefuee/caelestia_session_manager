@@ -318,11 +318,16 @@ launched with `--restore-last-session`. Private windows do not get that flag.
 ```sh
 ~/.local/share/hyprland-session-manager/src/session_manager.py save      # snapshot now
 ~/.local/share/hyprland-session-manager/src/session_manager.py restore   # replay
+~/.local/share/hyprland-session-manager/src/session_manager.py status    # session file + Hyprland availability
 ~/.local/share/hyprland-session-manager/src/session_manager.py --help
 
 systemctl --user list-timers hyprland-session-save.timer                 # autosave status
 journalctl --user -u hyprland-session-save.service                       # service output
 ```
+
+`status` is read-only and works outside a Hyprland session (no
+`HYPRLAND_INSTANCE_SIGNATURE` needed): it reports the session file path,
+mtime, window count and per-class breakdown, plus whether Hyprland answers.
 
 ## Troubleshooting
 
@@ -334,7 +339,7 @@ Everything the manager does is logged to
 | An app is not restored | the log for `Не удалось определить команду запуска` → add its class to `launch_commands` |
 | Windows land on wrong workspaces | raise `settle_seconds`; slow-loading apps need a bigger `restore_timeout` |
 | Special workspace layout looks wrong | keep `refresh_special` enabled |
-| Nothing is saved | `systemctl --user list-timers hyprland-session-save.timer`; is `HYPRLAND_INSTANCE_SIGNATURE` imported (did you log in through the Caelestia or `--hyprland-hook` hook)? |
+| Nothing is saved | `session_manager.py status` for a quick overview; `systemctl --user list-timers hyprland-session-save.timer`; is `HYPRLAND_INSTANCE_SIGNATURE` imported (did you log in through the Caelestia or `--hyprland-hook` hook)? |
 | Terminal reopens in `$HOME` | the shell child of the terminal could not be found in `/proc` |
 
 ## Uninstallation

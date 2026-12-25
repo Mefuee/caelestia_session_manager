@@ -4,6 +4,7 @@
 Использование:
     session_manager.py save      — записать открытые окна в session.json
     session_manager.py restore   — восстановить сессию (обычно вызывает lua-хук)
+    session_manager.py status    — показать состояние сессии и Hyprland
 """
 import configparser
 import glob
@@ -1402,20 +1403,74 @@ def restore_session():
             set_animations_enabled(True)
 
 
+def status():
+    """Диагностика: состояние файла сессии и доступность Hyprland.
+
+    Работает и вне сессии Hyprland (без HYPRLAND_INSTANCE_SIGNATURE):
+    статус сохранённой сессии полезен именно для отладки до логина.
+    Ничего не изменяет и не завершается ошибкой."""
+    if not os.path.exists(SESSION_FILE):
+        print(f"Сессия: не найдена ({SESSION_FILE})")
+    else:
+        stat = os.stat(SESSION_FILE)
+        mtime = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime))
+        print(f"Сессия: {SESSION_FILE}")
+        print(f"  изменена: {mtime}, размер: {stat.st_size} байт")
+        version = None
+        if os.path.isfile(SESSION_META_FILE):
+            try:
+                with open(SESSION_META_FILE, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                if isinstance(meta, dict):
+                    version = meta.get("version")
+            except (OSError, json.JSONDecodeError):
+                pass  # битая метаданная — просто не покажем версию
+        if version is not None:
+            print(f"  формат: v{version}")
+        session = load_session()
+        if session is None:
+            print("  состояние: нечитаемая сессия (подробности в логе)")
+        else:
+            classes = {}
+            workspaces = {}
+            for item in session:
+                classes[item["class"]] = classes.get(item["class"], 0) + 1
+                ws = str(item.get("workspace", "?"))
+                workspaces[ws] = workspaces.get(ws, 0) + 1
+            print(f"  окон: {len(session)}")
+            print("  классы: " + ", ".join(
+                f"{cls} ×{count}" for cls, count in sorted(classes.items())))
+            print("  воркспейсы: " + ", ".join(
+                f"{ws} ×{count}" for ws, count in sorted(workspaces.items())))
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        print("Hyprland: недоступен (HYPRLAND_INSTANCE_SIGNATURE не задан)")
+        return
+    monitors = get_monitors()
+    if monitors:
+        names = ", ".join(m.get("name", "?") for m in monitors)
+        print(f"Hyprland: отвечает, мониторы: {names}")
+    else:
+        print("Hyprland: не отвечает (hyprctl monitors вернул пустой список)")
+
+
 def main(argv=None):
     """Точка входа. Возвращает код возврата процесса.
 
     Без HYPRLAND_INSTANCE_SIGNATURE (скрипт запустили вне сессии Hyprland —
     например, из systemd-таймера до логина) сразу выходим с понятной
-    ошибкой и кодом 1: hyprctl всё равно не сможет подключиться."""
+    ошибкой и кодом 1: hyprctl всё равно не сможет подключиться.
+    Исключение — status: он и для запуска вне сессии и задуман."""
     argv = list(sys.argv[1:] if argv is None else argv)
     arg = argv[0] if argv else ""
     if arg in ("-h", "--help"):
         print(__doc__.strip())
         return 0
-    if arg not in ("save", "restore"):
-        print("Использование: session_manager.py [save|restore]", file=sys.stderr)
+    if arg not in ("save", "restore", "status"):
+        print("Использование: session_manager.py [save|restore|status]", file=sys.stderr)
         return 2
+    if arg == "status":
+        status()
+        return 0
     if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         print(
             "HYPRLAND_INSTANCE_SIGNATURE не задан: скрипт запущен вне сессии "

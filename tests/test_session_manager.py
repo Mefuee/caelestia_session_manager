@@ -769,6 +769,84 @@ class MainEntryTest(unittest.TestCase):
             self.assertEqual(sm.main(["-h"]), 0)
 
 
+class StatusTests(unittest.TestCase):
+    """Пункт 5a: CLI-команда status — диагностика, работает вне Hyprland."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.session_file = os.path.join(self.tmp.name, "session.json")
+        self.meta_file = os.path.join(self.tmp.name, "session-meta.json")
+        for name, path in (("SESSION_FILE", self.session_file),
+                           ("SESSION_META_FILE", self.meta_file)):
+            patcher = mock.patch.object(sm, name, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        log_patcher = mock.patch.object(sm, "log", lambda _: None)
+        log_patcher.start()
+        self.addCleanup(log_patcher.stop)
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+        self.addCleanup(env_patcher.stop)
+
+    def run_status(self, *argv):
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            rc = sm.main(list(argv) or ["status"])
+        return rc, stdout.getvalue()
+
+    def test_missing_session_without_hyprland_reports_both(self):
+        rc, out = self.run_status()
+        self.assertEqual(rc, 0)
+        self.assertIn("не найдена", out)
+        self.assertIn("недоступен", out)
+
+    def test_valid_session_reports_counts_and_monitors(self):
+        with open(self.session_file, "w", encoding="utf-8") as f:
+            json.dump([
+                {"class": "foot", "workspace": 1},
+                {"class": "foot", "workspace": 1},
+                {"class": "firefox", "workspace": 2},
+            ], f)
+        with open(self.meta_file, "w", encoding="utf-8") as f:
+            json.dump({"version": sm.SESSION_VERSION}, f)
+        with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "sig"}), \
+                mock.patch.object(sm, "get_monitors",
+                                  return_value=[{"name": "DP-1"}, {"name": "HDMI-A-1"}]):
+            rc, out = self.run_status()
+        self.assertEqual(rc, 0)
+        self.assertIn("окон: 3", out)
+        self.assertIn("foot ×2", out)
+        self.assertIn("firefox ×1", out)
+        self.assertIn("1 ×2", out)
+        self.assertIn("2 ×1", out)
+        self.assertIn(f"v{sm.SESSION_VERSION}", out)
+        self.assertIn("DP-1, HDMI-A-1", out)
+
+    def test_corrupt_session_reports_unreadable(self):
+        with open(self.session_file, "w", encoding="utf-8") as f:
+            f.write("[{broken")
+        rc, out = self.run_status()
+        self.assertEqual(rc, 0)
+        self.assertIn("нечитаема", out)
+
+    def test_signature_without_responsive_hyprland(self):
+        with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "sig"}), \
+                mock.patch.object(sm, "get_monitors", return_value=[]):
+            rc, out = self.run_status()
+        self.assertEqual(rc, 0)
+        self.assertIn("не отвечает", out)
+
+    def test_status_does_not_require_hyprland_env(self):
+        # main(["status"]) не должен требовать HYPRLAND_INSTANCE_SIGNATURE
+        # и не должен трогать save/restore.
+        with mock.patch.object(sm, "save_session") as save, \
+                mock.patch.object(sm, "restore_session") as restore:
+            rc, _ = self.run_status()
+        self.assertEqual(rc, 0)
+        save.assert_not_called()
+        restore.assert_not_called()
+
+
 class LoadSessionTest(unittest.TestCase):
     """load_session(): чтение v1/v2, битые данные, версия в meta."""
 

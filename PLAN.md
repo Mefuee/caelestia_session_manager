@@ -65,7 +65,12 @@
       им нужны свежие данные; тесты
 
 ## Фаза 5 — добор
-- [ ] 5a. CLI-команда `status`
+- [x] 5a. CLI-команда `status` — read-only диагностика: путь/mtime/размер
+      session.json, версия из meta, число окон, разбивка по классам и
+      воркспейсам, доступность Hyprland (signature → `get_monitors()`).
+      Работает без `HYPRLAND_INSTANCE_SIGNATURE` (проверка env в `main()`
+      обходится для `status`). Тесты: `StatusTests` (5 шт.), всего 71.
+      README: Manual usage + Troubleshooting.
 - [ ] 5b. Сохранение/восстановление групп окон (поле `grouped` из `clients -j`)
 - [ ] 5c. Тесты для `bind_saved_monitors`, `refresh_special_workspaces`, `settle_and_recover`,
       ветки сохранения терминала
