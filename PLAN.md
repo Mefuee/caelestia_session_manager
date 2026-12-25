@@ -9,15 +9,15 @@
 ## Фаза 1 — быстрые победы
 - [x] 0a. Закоммитить стаждённое изменение `.gitignore` (игнор `TODO.txt`)
 - [x] 0b. Создать `PLAN.md`
-- [ ] 1a. Убрать хардкод `"terminal_shell": "fish"` из `config.example.json` (закрывает TODO #1);
+- [x] 1a. Убрать хардкод `"terminal_shell": "fish"` из `config.example.json` (закрывает TODO #1);
       тест: пример конфига — валидный JSON, все ключи известны, `terminal_shell` не переопределён
-- [ ] 1b. Fail-fast вне Hyprland: `main(argv)` + проверка `HYPRLAND_INSTANCE_SIGNATURE` (код 1,
+- [x] 1b. Fail-fast вне Hyprland: `main(argv)` + проверка `HYPRLAND_INSTANCE_SIGNATURE` (код 1,
       понятное сообщение); тесты main()
-- [ ] 1c. Строгий разбор в `dispatch()`: returncode + префикс `error` вместо `"error" in out.lower()`;
+- [x] 1c. Строгий разбор в `dispatch()`: returncode + префикс `error` вместо `"error" in out.lower()`;
       тесты с мок-`subprocess.run` (успех `ok`/rc=0, ошибка `error: ...`/rc=7 — проверено на 0.57.2)
-- [ ] 1d. `build_cmd()`: try/except вокруг `TERMINALS[cls].format(...)` → дефолтный шаблон + warning
+- [x] 1d. `build_cmd()`: try/except вокруг `TERMINALS[cls].format(...)` → дефолтный шаблон + warning
       вместо `KeyError`; тесты
-- [ ] 1e. Лог через stdlib `logging` + `RotatingFileHandler` (даты в записях) вместо ручного
+- [x] 1e. Лог через stdlib `logging` + `RotatingFileHandler` (даты в записях) вместо ручного
       `trim_log()`; тесты записи и ротации
 
 ## Фаза 2 — bare Hyprland first-class
@@ -29,13 +29,21 @@
 - [ ] 2d. Обновить `tests/smoke.sh` под новый флаг
 
 ## Фаза 3 — формат session.json v2
-- [ ] 3a. `{"version": 2, "saved_at": <epoch>, "windows": [...]}` с обратной совместимостью v1;
+- [x] 3a. `{"version": 2, "saved_at": <epoch>, "windows": [...]}` с обратной совместимостью v1;
       логировать возраст снимка при restore; тесты v1/v2
 
 ## Фаза 4 — скорость восстановления
 - [ ] 4a. Ленивый `.desktop`-индекс с дисковым кэшем в `CACHE_DIR` (инвалидация по TTL/mtime)
 - [ ] 4b. Параллельный запуск окон с общим дедлайном ожидания (флаг конфига; поведение по
       умолчанию — уточнить с пользователем: включать сразу или выключено)
+- [x] 4c. Poll-по-состоянию в `verify_placement` вместо фиксированных sleep; константы таймига
+      (`e38bf48`)
+- [x] 4d. Кэш снимка `clients` между проходами сходимости раскладки, один снимок на
+      `apply_layout_ratios` (`9cc70f1`)
+- [ ] 4e. Убрать фиксированный `time.sleep(STARTUP_DELAY)` в начале restore: ждать готовности
+      Hyprland poll-ом (`monitors` непустой) с дедлайном; тесты
+- [ ] 4f. Проброс единственного снимка `clients` в `verify_placement` / `launch_and_wait` /
+      `settle_and_recover` / `save_session` вместо повторных `get_clients()`
 
 ## Фаза 5 — добор
 - [ ] 5a. CLI-команда `status`
