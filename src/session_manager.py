@@ -174,6 +174,10 @@ LAYOUT_POLL = 0.06
 STARTUP_POLL = 0.05
 # Максимум итераций сходимости для внутренних пропорций и размеров.
 LAYOUT_MAX_ITERATIONS = 6
+# Пауза после создания группы окон и число попыток добавить окно в группу:
+# Hyprland привязывает группу асинхронно, без задержки w.group может быть nil.
+GROUP_SETTLE = 0.15
+GROUP_ADD_RETRIES = 3
 
 
 def setup_logger():
@@ -338,6 +342,34 @@ def toggle_special(short_name):
 
 def focus_window(addr):
     return dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
+
+
+def eval_lua(expr):
+    """Выполняет Lua-выражение через `hyprctl eval`. Возвращает (ok, вывод).
+
+    В отличие от `dispatch`, `eval` не оборачивает выражение в hl.dispatch и
+    используется для чтения/изменения состояния через HL API (hl.get_window,
+    window.group:add/remove). Успех — код 0 и вывод без префикса `error`.
+    """
+    r = subprocess.run(["hyprctl", "eval", expr], capture_output=True, text=True)
+    out = (r.stdout + r.stderr).strip()
+    ok = r.returncode == 0 and not out.lower().startswith("error")
+    if not ok:
+        log(f"  eval не сработал: {expr}\n    ответ: {out}")
+    return ok, out
+
+
+def group_of(c):
+    """Список адресов группы, в которой состоит окно, или None.
+
+    `clients -j` отдаёт поле `grouped` как массив адресов ВСЕХ окон группы
+    (включая само окно). Для не-сгруппированного окна поле отсутствует или
+    пустое — возвращаем None.
+    """
+    grouped = c.get("grouped")
+    if isinstance(grouped, list) and len(grouped) > 0:
+        return list(grouped)
+    return None
 
 
 def workspace_target(c):
@@ -867,6 +899,9 @@ def save_session():
             entry["cwd"], command = get_terminal_state(c["pid"])
             if command:
                 entry["command"] = command
+        group = group_of(c)
+        if group:
+            entry["grouped"] = group
         session.append(entry)
 
     if not session:
@@ -1317,6 +1352,75 @@ def wait_for_hyprland():
         time.sleep(STARTUP_POLL)
 
 
+def collect_groups(session):
+    """Уникальные группы окон из сессии.
+
+    Каждая группа — список адресов (в порядке сохранения). Окна одной группы
+    дублируют один и тот же `grouped`, поэтому дедуплицируем по frozenset.
+    Возвращает список списков адресов.
+    """
+    seen = set()
+    groups = []
+    for item in session:
+        group = item.get("grouped")
+        if not isinstance(group, list) or len(group) < 2:
+            continue
+        key = frozenset(group)
+        if key in seen:
+            continue
+        seen.add(key)
+        groups.append(list(group))
+    return groups
+
+
+def restore_groups(session, addresses):
+    """Восстанавливает группы окон по сохранённому полю `grouped`.
+
+    Вызывается ПОСЛЕ раскладки окон (когда все окна на своих местах). Для
+    каждой сохранённой группы, все окна которой уже восстановлены:
+      1. создаём группу из первого окна через диспетчер `hl.dsp.group.toggle`
+         (он же расторгает существующую группу, поэтому сначала проверяем,
+         что окно ещё не сгруппировано);
+      2. добавляем остальные окна через HL API `window.group:add` (eval).
+
+    Окна, чьи адреса не восстановлены (приложение не запустилось), пропускаются.
+    """
+    groups = collect_groups(session)
+    if not groups:
+        return
+    restored = 0
+    for group in groups:
+        addrs = [a for a in group if a in addresses.values()]
+        if len(addrs) < 2:
+            log(f"Группа пропущена: восстановлено только {len(addrs)} из {len(group)} окон")
+            continue
+        first, rest = addrs[0], addrs[1:]
+        # toggle создаёт группу из одного окна; без задержки следующий eval
+        # может застать окно ещё без привязанной группы (w.group == nil).
+        if not dispatch(f'hl.dsp.group.toggle({{ window = "address:{first}" }})'):
+            log(f"Не удалось создать группу для {first}")
+            continue
+        time.sleep(GROUP_SETTLE)
+        for addr in rest:
+            # Hyprland привязывает группу асинхронно; проверяем фактическое
+            # состояние через clients -j (поле grouped), а не результат eval.
+            for attempt in range(GROUP_ADD_RETRIES):
+                eval_lua(
+                    f"local w = hl.get_window('address:{first}'); "
+                    f"if w and w.group then w.group:add(hl.get_window('address:{addr}')) end"
+                )
+                time.sleep(GROUP_SETTLE)
+                clients = {c.get("address"): c for c in get_clients()}
+                grouped = clients.get(addr, {}).get("grouped") or []
+                if first in grouped:
+                    break
+            else:
+                log(f"Не удалось добавить {addr} в группу {first}")
+        restored += 1
+    if restored:
+        log(f"Восстановлено групп: {restored}")
+
+
 def restore_session_impl():
     session = load_session()
     if session is None:
@@ -1386,6 +1490,7 @@ def restore_session_impl():
     verify_placement(placed)
     if REFRESH_SPECIAL:
         refresh_special_workspaces(placed)
+    restore_groups(session, addresses)
     if original_workspace is not None and str(get_active_workspace().get("id")) != str(original_workspace):
         focus_workspace(original_workspace)
     if original_window and get_active_window().get("address") != original_window:

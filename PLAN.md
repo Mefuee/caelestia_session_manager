@@ -71,7 +71,11 @@
       Работает без `HYPRLAND_INSTANCE_SIGNATURE` (проверка env в `main()`
       обходится для `status`). Тесты: `StatusTests` (5 шт.), всего 71.
       README: Manual usage + Troubleshooting.
-- [ ] 5b. Сохранение/восстановление групп окон (поле `grouped` из `clients -j`)
+- [x] 5b. Сохранение/восстановление групп окон (поле `grouped` из `clients -j`)
+      — `group_of()` читает `grouped`, `save_session` пишет его в entry;
+      `collect_groups()` дедуплицирует, `restore_groups()` пересоздаёт группу
+      через `hl.dsp.group.toggle` + `window.group:add` (eval) с retry и settle.
+      Тесты: `GroupTests` (6 шт.), всего 77. Проверено на живой сессии.
 - [ ] 5c. Тесты для `bind_saved_monitors`, `refresh_special_workspaces`, `settle_and_recover`,
       ветки сохранения терминала
 - [ ] 5d. (roadmap) Масштабирование геометрии под текущее разрешение мониторов

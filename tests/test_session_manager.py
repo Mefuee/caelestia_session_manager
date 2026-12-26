@@ -1098,5 +1098,73 @@ class LayoutConvergenceCacheTest(unittest.TestCase):
         self.assertLessEqual(resize.call_count, sm.LAYOUT_MAX_ITERATIONS)
 
 
+class GroupTests(unittest.TestCase):
+    def test_group_of_returns_none_for_ungrouped(self):
+        self.assertIsNone(sm.group_of({"address": "0x1"}))
+        self.assertIsNone(sm.group_of({"address": "0x1", "grouped": []}))
+
+    def test_group_of_returns_list_for_grouped(self):
+        self.assertEqual(sm.group_of({"address": "0x1", "grouped": ["0x1", "0x2"]}), ["0x1", "0x2"])
+
+    def test_collect_groups_dedupes_and_skips_singles(self):
+        session = [
+            entry("a", 0, 0, 100, 100, grouped=["0x1", "0x2"]),
+            entry("b", 0, 0, 100, 100, grouped=["0x1", "0x2"]),  # та же группа
+            entry("c", 0, 0, 100, 100, grouped=["0x3"]),         # одиночка — не группа
+            entry("d", 0, 0, 100, 100, grouped=["0x4", "0x5"]),  # вторая группа
+        ]
+        groups = sm.collect_groups(session)
+        self.assertEqual(groups, [["0x1", "0x2"], ["0x4", "0x5"]])
+
+    def test_restore_groups_creates_and_adds(self):
+        session = [
+            entry("a", 0, 0, 100, 100, grouped=["0x1", "0x2"]),
+            entry("b", 0, 0, 100, 100, grouped=["0x1", "0x2"]),
+        ]
+        addresses = {0: "0x1", 1: "0x2"}
+        dispatched = []
+        evalled = []
+        # После add окно 0x2 должно оказаться в группе 0x1.
+        clients_after = [
+            {"address": "0x1", "grouped": ["0x1", "0x2"]},
+            {"address": "0x2", "grouped": ["0x1", "0x2"]},
+        ]
+        with mock.patch.object(sm, "dispatch", side_effect=lambda e: dispatched.append(e) or True), \
+                mock.patch.object(sm, "eval_lua", side_effect=lambda e: evalled.append(e) or (True, "")), \
+                mock.patch.object(sm, "get_clients", return_value=clients_after), \
+                mock.patch.object(sm.time, "sleep", lambda _: None), \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.restore_groups(session, addresses)
+        # Первый вызов — создание группы из первого окна.
+        self.assertEqual(len(dispatched), 1)
+        self.assertIn("hl.dsp.group.toggle", dispatched[0])
+        self.assertIn("address:0x1", dispatched[0])
+        # Второй — добавление второго окна через group:add.
+        self.assertEqual(len(evalled), 1)
+        self.assertIn("group:add", evalled[0])
+        self.assertIn("address:0x2", evalled[0])
+
+    def test_restore_groups_skips_incomplete(self):
+        session = [
+            entry("a", 0, 0, 100, 100, grouped=["0x1", "0x2"]),
+            entry("b", 0, 0, 100, 100, grouped=["0x1", "0x2"]),
+        ]
+        # Восстановлено только одно окно — группа не создаётся.
+        addresses = {0: "0x1"}
+        dispatched = []
+        with mock.patch.object(sm, "dispatch", side_effect=lambda e: dispatched.append(e) or True), \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.restore_groups(session, addresses)
+        self.assertEqual(dispatched, [])
+
+    def test_restore_groups_noop_without_groups(self):
+        session = [entry("a", 0, 0, 100, 100)]
+        dispatched = []
+        with mock.patch.object(sm, "dispatch", side_effect=lambda e: dispatched.append(e) or True), \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.restore_groups(session, {0: "0x1"})
+        self.assertEqual(dispatched, [])
+
+
 if __name__ == "__main__":
     unittest.main()
