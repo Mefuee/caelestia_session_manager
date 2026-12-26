@@ -76,7 +76,9 @@
       `collect_groups()` дедуплицирует, `restore_groups()` пересоздаёт группу
       через `hl.dsp.group.toggle` + `window.group:add` (eval) с retry и settle.
       Тесты: `GroupTests` (6 шт.), всего 77. Проверено на живой сессии.
-- [ ] 5c. Тесты для `bind_saved_monitors`, `refresh_special_workspaces`, `settle_and_recover`,
-      ветки сохранения терминала
+- [x] 5c. Тесты для `bind_saved_monitors`, `refresh_special_workspaces`, `settle_and_recover`,
+      ветки сохранения терминала: `MonitorBindingTests` (4), `SpecialWorkspaceTests` (4),
+      `SettleRecoverTests` (3, с моками `time.monotonic`/`get_clients`),
+      `TerminalSaveTests` (2). Всего 90 тестов.
 - [ ] 5d. (roadmap) Масштабирование геометрии под текущее разрешение мониторов
       (`clients -j` отдаёт `monitor` индексом, `monitors -j` — id+name)

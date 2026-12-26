@@ -1166,5 +1166,184 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(dispatched, [])
 
 
+class MonitorBindingTests(unittest.TestCase):
+    def session_with(self, **extra):
+        item = entry("foot", 0, 0, 100, 100)
+        item.update(extra)
+        return [item]
+
+    def test_bound_to_available_monitor(self):
+        session = self.session_with(monitor="HDMI-A-1")
+        with mock.patch.object(sm, "get_monitors",
+                               return_value=[{"name": "eDP-1"}, {"name": "HDMI-A-1"}]), \
+                mock.patch.object(sm, "move_workspace_to_monitor") as move, \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.bind_saved_monitors(session)
+        move.assert_called_once_with(1, "HDMI-A-1")
+
+    def test_missing_monitor_is_skipped_with_log(self):
+        session = self.session_with(monitor="DP-1")
+        with mock.patch.object(sm, "get_monitors", return_value=[{"name": "eDP-1"}]), \
+                mock.patch.object(sm, "move_workspace_to_monitor") as move, \
+                mock.patch.object(sm, "log") as log:
+            sm.bind_saved_monitors(session)
+        move.assert_not_called()
+        log.assert_called_once()
+        self.assertIn("DP-1", log.call_args[0][0])
+
+    def test_special_workspace_is_not_bound(self):
+        session = self.session_with(workspace="special:game", monitor="eDP-1")
+        with mock.patch.object(sm, "get_monitors", return_value=[{"name": "eDP-1"}]), \
+                mock.patch.object(sm, "move_workspace_to_monitor") as move, \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.bind_saved_monitors(session)
+        move.assert_not_called()
+
+    def test_duplicate_workspace_monitor_pairs_bound_once(self):
+        session = self.session_with(monitor="HDMI-A-1") + self.session_with(monitor="HDMI-A-1")
+        with mock.patch.object(sm, "get_monitors", return_value=[{"name": "HDMI-A-1"}]), \
+                mock.patch.object(sm, "move_workspace_to_monitor") as move, \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.bind_saved_monitors(session)
+        move.assert_called_once_with(1, "HDMI-A-1")
+
+
+class SpecialWorkspaceTests(unittest.TestCase):
+    def test_special_workspace_is_toggled_and_windows_focused(self):
+        placed = [
+            ("0xa", {"workspace": "special:game"}),
+            ("0xb", {"workspace": "special:game"}),
+        ]
+        with mock.patch.object(sm, "get_monitors", return_value=[]), \
+                mock.patch.object(sm, "toggle_special", return_value=True) as toggle, \
+                mock.patch.object(sm, "focus_window") as focus, \
+                mock.patch.object(sm.time, "sleep", lambda _: None), \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.refresh_special_workspaces(placed)
+        # Показать special, сфокусировать окна, снова скрыть.
+        self.assertEqual(toggle.call_args_list, [mock.call("game"), mock.call("game")])
+        self.assertEqual(focus.call_args_list, [mock.call("0xa"), mock.call("0xb")])
+
+    def test_already_shown_special_is_left_alone(self):
+        placed = [("0xa", {"workspace": "special:game"})]
+        monitors = [{"specialWorkspace": {"name": "special:game"}}]
+        with mock.patch.object(sm, "get_monitors", return_value=monitors), \
+                mock.patch.object(sm, "toggle_special") as toggle, \
+                mock.patch.object(sm, "focus_window") as focus, \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.refresh_special_workspaces(placed)
+        toggle.assert_not_called()
+        focus.assert_not_called()
+
+    def test_without_special_windows_nothing_happens(self):
+        placed = [("0xa", {"workspace": 1})]
+        with mock.patch.object(sm, "get_monitors") as monitors, \
+                mock.patch.object(sm, "toggle_special") as toggle:
+            sm.refresh_special_workspaces(placed)
+        monitors.assert_not_called()
+        toggle.assert_not_called()
+
+    def test_failed_toggle_skips_focus(self):
+        placed = [("0xa", {"workspace": "special:game"})]
+        with mock.patch.object(sm, "get_monitors", return_value=[]), \
+                mock.patch.object(sm, "toggle_special", return_value=False) as toggle, \
+                mock.patch.object(sm, "focus_window") as focus, \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.refresh_special_workspaces(placed)
+        toggle.assert_called_once_with("game")
+        focus.assert_not_called()
+
+
+class SettleRecoverTests(unittest.TestCase):
+    def test_replacement_window_is_recovered(self):
+        session = [entry("foot", 0, 0, 100, 100)]
+        addresses = {0: "0xold"}
+        known = {"0xold"}
+        clients = [{"address": "0xnew", "class": "foot", "mapped": True}]
+        # monotonic: дедлайн + два прохода цикла (замена, затем settled).
+        with mock.patch.object(sm, "get_clients", return_value=clients), \
+                mock.patch.object(sm.time, "monotonic",
+                                  side_effect=[0, sm.SETTLE_SECONDS, 2 * sm.SETTLE_SECONDS]), \
+                mock.patch.object(sm.time, "sleep", lambda _: None), \
+                mock.patch.object(sm, "restore_window_item") as restore, \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.settle_and_recover(session, {}, addresses, known)
+        restore.assert_called_once()
+        item, c, step, addrs = restore.call_args[0]
+        self.assertEqual(c["address"], "0xnew")
+        self.assertIsNone(step)
+        self.assertEqual(addresses, {0: "0xnew"})
+        self.assertIn("0xnew", known)
+
+    def test_gone_window_is_dropped_after_timeout(self):
+        session = [entry("foot", 0, 0, 100, 100)]
+        addresses = {0: "0xold"}
+        known = {"0xold"}
+        with mock.patch.object(sm, "get_clients", return_value=[]), \
+                mock.patch.object(sm.time, "monotonic",
+                                  side_effect=[0, 0, sm.RESTORE_TIMEOUT + 1]), \
+                mock.patch.object(sm.time, "sleep", lambda _: None), \
+                mock.patch.object(sm, "log") as log:
+            sm.settle_and_recover(session, {}, addresses, known)
+        self.assertEqual(addresses, {})
+        log.assert_any_call("  окно foot закрылось и не появилось снова")
+
+    def test_settled_session_returns_without_recovery(self):
+        session = [entry("foot", 0, 0, 100, 100)]
+        addresses = {0: "0xa"}
+        clients = [{"address": "0xa", "class": "foot", "mapped": True}]
+        with mock.patch.object(sm, "get_clients", return_value=clients) as clients_mock, \
+                mock.patch.object(sm.time, "monotonic",
+                                  side_effect=[0, 0, sm.SETTLE_SECONDS]), \
+                mock.patch.object(sm.time, "sleep", lambda _: None), \
+                mock.patch.object(sm, "restore_window_item") as restore, \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.settle_and_recover(session, {}, addresses, known=set())
+        self.assertEqual(clients_mock.call_count, 2)
+        restore.assert_not_called()
+        self.assertEqual(addresses, {0: "0xa"})
+
+
+class TerminalSaveTests(unittest.TestCase):
+    def save_with_terminal(self, terminal_state):
+        clients = [{
+            "address": "0xt",
+            "class": "foot",
+            "pid": 100,
+            "mapped": True,
+            "workspace": {"id": 1, "name": "1"},
+            "monitor": 0,
+            "floating": False,
+            "at": [0, 0],
+            "size": [100, 100],
+        }]
+        workspaces = [{"id": 1, "name": "1", "tiledLayout": "dwindle"}]
+        monitors = [{"id": 0, "name": "eDP-1"}]
+        with tempfile.TemporaryDirectory() as directory:
+            session_file = Path(directory) / "session.json"
+            with mock.patch.object(sm, "SESSION_FILE", str(session_file)), \
+                    mock.patch.object(sm, "STATE_DIR", directory), \
+                    mock.patch.object(sm, "get_clients", return_value=clients), \
+                    mock.patch.object(sm, "get_workspaces", return_value=workspaces), \
+                    mock.patch.object(sm, "get_monitors", return_value=monitors), \
+                    mock.patch.object(sm, "get_desktop_index", return_value={}), \
+                    mock.patch.object(sm, "resolve_cmd", side_effect=lambda c, _: "foot"), \
+                    mock.patch.object(sm, "TERMINALS", {"foot": "foot {options} {shell}"}), \
+                    mock.patch.object(sm, "get_terminal_state", return_value=terminal_state), \
+                    mock.patch.object(sm, "log", lambda _: None):
+                sm.save_session()
+            return json.loads(session_file.read_text(encoding="utf-8"))
+
+    def test_terminal_cwd_and_command_are_saved(self):
+        saved = self.save_with_terminal(("/home/user/project", "vim"))
+        self.assertEqual(saved[0]["cwd"], "/home/user/project")
+        self.assertEqual(saved[0]["command"], "vim")
+
+    def test_idle_terminal_has_no_command_key(self):
+        saved = self.save_with_terminal(("/home/user", None))
+        self.assertEqual(saved[0]["cwd"], "/home/user")
+        self.assertNotIn("command", saved[0])
+
+
 if __name__ == "__main__":
     unittest.main()
