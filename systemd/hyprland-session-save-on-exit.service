@@ -1,0 +1,15 @@
+[Unit]
+Description=Save Hyprland window session before logout or shutdown
+DefaultDependencies=no
+Before=shutdown.target reboot.target halt.target poweroff.target
+Conflicts=shutdown.target reboot.target halt.target poweroff.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=%h/.local/share/hyprland-session-manager/src/session_manager.py save
+TimeoutStopSec=10s
+
+[Install]
+WantedBy=default.target
