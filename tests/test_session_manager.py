@@ -556,10 +556,14 @@ class DesktopIndexCacheTests(unittest.TestCase):
 
     def test_new_desktop_file_invalidates_cache(self):
         session_manager.get_desktop_index()
-        self.write_desktop("bar.desktop", "Exec=/usr/bin/bar\n")
-        self.touch("bar.desktop")
+        # Ключ не пересекается ни с name ("foo"), ни со StartupWMClass ("bar")
+        # foo.desktop: иначе результат пересборки зависит от порядка glob'а
+        # (setdefault не переписывает существующий ключ) — тест падал бы
+        # на ФС с другим порядком выдачи каталога, например в CI.
+        self.write_desktop("baz.desktop", "Exec=/usr/bin/baz\n")
+        self.touch("baz.desktop")
         index = session_manager.get_desktop_index()
-        self.assertEqual(index["bar"], "/usr/bin/bar")
+        self.assertEqual(index["baz"], "/usr/bin/baz")
 
     def test_expired_ttl_rebuilds(self):
         session_manager.get_desktop_index()
@@ -1490,7 +1494,13 @@ class TerminalSaveTests(unittest.TestCase):
         monitors = [{"id": 0, "name": "eDP-1"}]
         with tempfile.TemporaryDirectory() as directory:
             session_file = Path(directory) / "session.json"
+            # SESSION_META_FILE — конкатенация на момент импорта модуля,
+            # поэтому патчится отдельно от STATE_DIR (иначе save_session
+            # пишет мету в реальный state-каталог, а в CI — падает:
+            # его просто нет).
+            meta_file = Path(directory) / "session-meta.json"
             with mock.patch.object(sm, "SESSION_FILE", str(session_file)), \
+                    mock.patch.object(sm, "SESSION_META_FILE", str(meta_file)), \
                     mock.patch.object(sm, "STATE_DIR", directory), \
                     mock.patch.object(sm, "get_clients", return_value=clients), \
                     mock.patch.object(sm, "get_workspaces", return_value=workspaces), \
