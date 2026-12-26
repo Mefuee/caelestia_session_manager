@@ -186,6 +186,8 @@ fi
 # ── 5b. Hyprland hook (opt-in, added, never overwritten) ─────────────────
 if [ "$ADD_HYPRLAND_HOOK" -eq 1 ]; then
     if [ ! -d "$(dirname -- "$HYPRLAND_HOOK")" ]; then
+        # Тильда здесь — буквальный текст сообщения, не путь для раскрытия.
+        # shellcheck disable=SC2088
         warn "~/.config/hypr does not exist yet"
         warn "the hook will be created now and picked up on the next Hyprland start"
     fi
