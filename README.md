@@ -219,7 +219,7 @@ to defaults, and a missing file is fine too.
 | `refresh_special` | bool | `true` | toggle special workspaces after restore to fix their layout |
 | `restore_layout` | bool | `true` | reconstruct tiled layouts on `dwindle` workspaces; disable to use default placement |
 | `restore_browser_sessions` | bool | `true` | configure Firefox/Zen profile preferences and add Chromium's `--restore-last-session` |
-| `opaque_terminal_commands` | bool | `true` | launch foot with an opaque, unblurred background only when restoring a foreground command; plain shells keep their normal transparency |
+| `opaque_terminal_commands` | bool | `false` | opt-in: launch foot with an opaque, unblurred background only when restoring a foreground command; off by default, so restored terminals inherit the user's theme (transparency, blur) |
 | `parallel_launch` | bool | `true` | launch all windows at once and wait for them with one shared `restore_timeout` deadline; disable to launch and place each window one by one |
 
 Merge semantics:
@@ -283,15 +283,22 @@ special ones. `layout` records the workspace's tiled layout, and `monitor`
 records its monitor name. For terminals `cmd` is unused — the `terminals`
 template rebuilds the launch command. `cwd` is the shell's working directory;
 `command` is its foreground process with original arguments. After that command
-exits, an interactive shell remains open. When `opaque_terminal_commands` is
-enabled, foot receives per-instance `alpha=1.0` and `blur=no` only for restored
-commands; the user's global foot configuration and plain shells are unaffected.
-Animations and the originally focused workspace/window are restored after the
-placement pass.
+exits, an interactive shell remains open. Restored terminals inherit the user's
+terminal theme as-is (transparency, blur); only when `opaque_terminal_commands`
+is explicitly enabled does foot receive per-instance `alpha=1.0` and `blur=no`
+for restored commands. The user's global foot configuration and plain shells
+are unaffected either way. Animations and the originally focused
+workspace/window are restored after the placement pass.
 
 Only arguments known to the process are restored: `vim file.txt` reopens that
 file, but buffers opened later through editor commands require editor-specific
 integration. Shell pipelines and terminal multiplexers may need manual tuning.
+
+**Trust note:** `command` and `cwd` from `session.json` are consumed at restore
+time: `command` is executed through a shell inside the terminal, and `cwd`
+becomes its working directory. The session file is a plain user-owned local
+file — treat it as trusted input and never restore a session of unknown
+provenance.
 
 ### Tiled layout restoration
 

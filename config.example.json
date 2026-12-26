@@ -24,6 +24,6 @@
   "refresh_special": true,
   "restore_layout": true,
   "restore_browser_sessions": true,
-  "opaque_terminal_commands": true,
+  "opaque_terminal_commands": false,
   "parallel_launch": true
 }

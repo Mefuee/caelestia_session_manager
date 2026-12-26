@@ -67,7 +67,10 @@ DEFAULT_CONFIG = {
     "refresh_special": True,
     "restore_layout": True,
     "restore_browser_sessions": True,
-    "opaque_terminal_commands": True,
+    # По умолчанию выключено: терминалы при restore наследуют тему
+    # пользователя (полупрозрачность, blur). Включается осознанно, если
+    # нужно визуально отделить терминал с командой от обычного shell.
+    "opaque_terminal_commands": False,
     "parallel_launch": True,
 }
 
@@ -299,29 +302,39 @@ def dispatch(expr):
 
 
 def move_to_workspace(addr, ws):
-    # ws: число или "special:имя"
+    # ws: число или "special:имя". Адрес и имя стола приходят из session.json,
+    # поэтому подставляем их через json.dumps — это и Lua-строка, и защита
+    # от кавычек/бэкslash'ей в данных.
     return dispatch(
-        f'hl.dsp.window.move({{ workspace = "{ws}", window = "address:{addr}", follow = false }})'
+        f"hl.dsp.window.move({{ workspace = {json.dumps(str(ws))}, "
+        f"window = {json.dumps('address:' + str(addr))}, follow = false }})"
     )
 
 
 def set_floating(addr, state):
     action = "enable" if state else "disable"
-    return dispatch(f'hl.dsp.window.float({{ action = "{action}", window = "address:{addr}" }})')
+    return dispatch(
+        f"hl.dsp.window.float({{ action = {json.dumps(action)}, "
+        f"window = {json.dumps('address:' + str(addr))} }})"
+    )
 
 
 def resize_window(addr, size, relative=False):
     w, h = size
     relative = "true" if relative else "false"
     return dispatch(
-        f'hl.dsp.window.resize({{ x = {w}, y = {h}, relative = {relative}, window = "address:{addr}" }})'
+        f"hl.dsp.window.resize({{ x = {json.dumps(w)}, y = {json.dumps(h)}, "
+        f"relative = {relative}, window = {json.dumps('address:' + str(addr))} }})"
     )
 
 
 def set_geometry(addr, at, size):
     x, y = at
     resize_window(addr, size)
-    dispatch(f'hl.dsp.window.move({{ x = {x}, y = {y}, relative = false, window = "address:{addr}" }})')
+    dispatch(
+        f"hl.dsp.window.move({{ x = {json.dumps(x)}, y = {json.dumps(y)}, "
+        f"relative = false, window = {json.dumps('address:' + str(addr))} }})"
+    )
 
 
 def layout_message(message):
@@ -336,12 +349,12 @@ def move_workspace_to_monitor(ws, monitor):
 
 def toggle_special(short_name):
     # В вашем конфиге: hl.dsp.workspace.toggle_special() без аргумента = "special"
-    arg = "" if short_name == "special" else f'"{short_name}"'
+    arg = "" if short_name == "special" else json.dumps(short_name)
     return dispatch(f"hl.dsp.workspace.toggle_special({arg})")
 
 
 def focus_window(addr):
-    return dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
+    return dispatch(f"hl.dsp.focus({{ window = {json.dumps('address:' + str(addr))} }})")
 
 
 def eval_lua(expr):
@@ -916,8 +929,12 @@ def save_session():
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(session, f, ensure_ascii=False, indent=1)
     os.replace(tmp, SESSION_FILE)
-    with open(SESSION_META_FILE, "w", encoding="utf-8") as f:
+    # Метаданные пишем так же атомарно: обрыв записи не должен оставить
+    # полу-fайл рядом с рабочей сессией.
+    meta_tmp = SESSION_META_FILE + ".tmp"
+    with open(meta_tmp, "w", encoding="utf-8") as f:
         json.dump({"version": SESSION_VERSION}, f)
+    os.replace(meta_tmp, SESSION_META_FILE)
     configure_browser_sessions(session)
     log(f"Сессия сохранена. Окон: {len(session)}: {[s['class'] for s in session]}")
 
@@ -1301,6 +1318,44 @@ def apply_layout_ratios(session, plans, addresses):
         converge_tiled_sizes(session, plan, addresses, clients=clients)
 
 
+# Типы полей session.json, которые restore действительно читает. Отсутствующее
+# поле допустимо (сессии v1 хранят не все поля), Null допустим там, где save
+# его пишет (cmd у не-терминалов без команды, layout при неизвестном столе,
+# monitor при отсутствующем ключе) — но если поле есть и не Null, его тип
+# сверяется: повреждённый файл отклоняется целиком на загрузке, а не роняет
+# restore в середине выполнения.
+_SESSION_FIELD_TYPES = {
+    "cmd": (str, type(None)),
+    "workspace": (int, str),
+    "monitor": (str, type(None)),
+    "layout": (str, type(None)),
+    "floating": bool,
+    "cwd": (str, type(None)),
+    "command": str,
+}
+
+
+def _validate_session_fields(session):
+    """Проверяет типы полей окон session.json; бросает ValueError."""
+    for item in session:
+        cls = item.get("class")
+        for field, types in _SESSION_FIELD_TYPES.items():
+            if field in item and not isinstance(item[field], types):
+                raise ValueError(f"окно {cls!r}: поле {field!r} неверного типа")
+        for field in ("at", "size"):
+            value = item.get(field)
+            if value is None:
+                continue
+            if not (isinstance(value, list) and len(value) == 2
+                    and all(isinstance(n, (int, float)) and not isinstance(n, bool)
+                            for n in value)):
+                raise ValueError(f"окно {cls!r}: поле {field!r} должно быть парой чисел")
+        grouped = item.get("grouped")
+        if grouped is not None and not (
+                isinstance(grouped, list) and all(isinstance(a, str) for a in grouped)):
+            raise ValueError(f"окно {cls!r}: поле 'grouped' должно быть списком адресов")
+
+
 def load_session():
     """Читает session.json (и, при наличии, session-meta.json).
 
@@ -1317,6 +1372,7 @@ def load_session():
             raise ValueError("корневой элемент сессии должен быть массивом окон")
         if any(not isinstance(item.get("class"), str) or not item["class"] for item in session):
             raise ValueError("у каждого окна должен быть непустой строковый class")
+        _validate_session_fields(session)
     except (OSError, json.JSONDecodeError, ValueError) as e:
         log(f"Не удалось прочитать сессию: {e}")
         return None
@@ -1397,7 +1453,9 @@ def restore_groups(session, addresses):
         first, rest = addrs[0], addrs[1:]
         # toggle создаёт группу из одного окна; без задержки следующий eval
         # может застать окно ещё без привязанной группы (w.group == nil).
-        if not dispatch(f'hl.dsp.group.toggle({{ window = "address:{first}" }})'):
+        # Адреса подставляем через json.dumps: в Lua двойные кавычки —
+        # тоже строковый литерал, а кавычки/бэкslash'и в данных экранируются.
+        if not dispatch(f"hl.dsp.group.toggle({{ window = {json.dumps('address:' + first)} }})"):
             log(f"Не удалось создать группу для {first}")
             continue
         time.sleep(GROUP_SETTLE)
@@ -1406,8 +1464,8 @@ def restore_groups(session, addresses):
             # состояние через clients -j (поле grouped), а не результат eval.
             for attempt in range(GROUP_ADD_RETRIES):
                 eval_lua(
-                    f"local w = hl.get_window('address:{first}'); "
-                    f"if w and w.group then w.group:add(hl.get_window('address:{addr}')) end"
+                    f"local w = hl.get_window({json.dumps('address:' + first)}); "
+                    f"if w and w.group then w.group:add(hl.get_window({json.dumps('address:' + addr)})) end"
                 )
                 time.sleep(GROUP_SETTLE)
                 clients = {c.get("address"): c for c in get_clients()}

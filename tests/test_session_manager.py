@@ -640,7 +640,9 @@ class SaveTests(unittest.TestCase):
         monitors = [{"id": 0, "name": "eDP-1"}, {"id": 1, "name": "HDMI-A-1"}]
         with tempfile.TemporaryDirectory() as directory:
             session_file = Path(directory) / "session.json"
+            meta_file = Path(directory) / "session-meta.json"
             with mock.patch.object(session_manager, "SESSION_FILE", str(session_file)), \
+                    mock.patch.object(session_manager, "SESSION_META_FILE", str(meta_file)), \
                     mock.patch.object(session_manager, "STATE_DIR", directory), \
                     mock.patch.object(session_manager, "get_clients", return_value=clients), \
                     mock.patch.object(session_manager, "get_workspaces", return_value=workspaces), \
@@ -660,23 +662,70 @@ class SaveTests(unittest.TestCase):
         self.assertEqual(saved[1]["layout"], "master")
         self.assertEqual(saved[1]["monitor"], "HDMI-A-1")
 
+    def test_session_meta_is_written_atomically(self):
+        # Метаданные пишутся по схеме tmp + os.replace, как и session.json:
+        # обрыв записи не должен оставить полу-fайл рядом с сессией.
+        clients = [
+            {
+                "address": "0xa",
+                "class": "a",
+                "mapped": True,
+                "workspace": {"id": 1, "name": "1"},
+                "monitor": 0,
+                "floating": False,
+                "at": [10, 20],
+                "size": [700, 500],
+            },
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            session_file = Path(directory) / "session.json"
+            meta_file = Path(directory) / "session-meta.json"
+            with mock.patch.object(session_manager, "SESSION_FILE", str(session_file)), \
+                    mock.patch.object(session_manager, "SESSION_META_FILE", str(meta_file)), \
+                    mock.patch.object(session_manager, "STATE_DIR", directory), \
+                    mock.patch.object(session_manager, "get_clients", return_value=clients), \
+                    mock.patch.object(session_manager, "get_workspaces", return_value=[]), \
+                    mock.patch.object(session_manager, "get_monitors", return_value=[]), \
+                    mock.patch.object(session_manager, "get_desktop_index", return_value={}), \
+                    mock.patch.object(session_manager, "resolve_cmd", side_effect=lambda c, _: c["class"]), \
+                    mock.patch.object(session_manager.os, "replace", wraps=os.replace) as replace_mock, \
+                    mock.patch.object(session_manager, "log", lambda _: None):
+                session_manager.save_session()
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            replaced = [str(call.args[1]) for call in replace_mock.call_args_list]
+
+        self.assertEqual(meta, {"version": session_manager.SESSION_VERSION})
+        self.assertEqual(replaced, [str(session_file), str(meta_file)])
+        self.assertFalse(Path(str(meta_file) + ".tmp").exists())
+        self.assertFalse(Path(str(session_file) + ".tmp").exists())
+
 
 class ExampleConfigTest(unittest.TestCase):
     """config.example.json должен быть валидным и актуальным."""
 
-    def test_example_config_is_valid(self):
+    @staticmethod
+    def example_config():
         path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "config.example.json",
         )
         with open(path, encoding="utf-8") as handle:
-            config = json.load(handle)
+            return json.load(handle)
+
+    def test_example_config_is_valid(self):
+        config = self.example_config()
         # Все ключи примера должны быть реально поддержаны скриптом.
         self.assertTrue(set(config).issubset(sm.DEFAULT_CONFIG))
         # Оболочка терминала не должна быть захардкожена: fish — лишь
         # пример, и в дефолтах у него есть fallback ("").
         self.assertNotIn("terminal_shell", config)
         self.assertIsInstance(sm.DEFAULT_CONFIG["terminal_shell"], str)
+
+    def test_opaque_terminal_commands_is_opt_in(self):
+        # По умолчанию выключено: восстановленные терминалы наследуют тему
+        # пользователя (прозрачность, blur), а не плоский серый фон.
+        self.assertIs(sm.DEFAULT_CONFIG["opaque_terminal_commands"], False)
+        self.assertIs(self.example_config().get("opaque_terminal_commands"), False)
 
 
 class BuildCmdBrokenTemplateTest(unittest.TestCase):
@@ -723,6 +772,72 @@ class DispatchParsingTest(unittest.TestCase):
         # Старая проверка `"error" in out.lower()` давала ложный провал,
         # когда слово "error" встречалось в аргументах выражения.
         self.assertTrue(self.run_dispatch("ok\n"))
+
+
+class DispatchEscapingTest(unittest.TestCase):
+    """Адреса, имена столов и группы из session.json экранируются json.dumps.
+
+    Значения попадают в Lua-выражение диспетчера; без экранирования кавычка
+    в данных закрыла бы строковый литерал и подменила restante выражения."""
+
+    def setUp(self):
+        patcher = mock.patch.object(sm, "dispatch")
+        self.dispatch_mock = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def expr(self, index=0):
+        return self.dispatch_mock.call_args_list[index][0][0]
+
+    def test_move_to_workspace_escapes_address_and_workspace(self):
+        sm.move_to_workspace('0xa"; pwned()', 'special:"x"')
+        self.assertEqual(
+            self.expr(),
+            'hl.dsp.window.move({ workspace = "special:\\"x\\"", '
+            'window = "address:0xa\\"; pwned()", follow = false })',
+        )
+
+    def test_set_floating_escapes_address(self):
+        sm.set_floating('0xa"x', True)
+        self.assertEqual(
+            self.expr(),
+            'hl.dsp.window.float({ action = "enable", window = "address:0xa\\"x" })',
+        )
+
+    def test_resize_window_escapes_address(self):
+        sm.resize_window('0xa"x', [700, 500])
+        self.assertEqual(
+            self.expr(),
+            'hl.dsp.window.resize({ x = 700, y = 500, relative = false, '
+            'window = "address:0xa\\"x" })',
+        )
+
+    def test_set_geometry_escapes_address(self):
+        sm.set_geometry('0xa"x', [10, 20], [300, 400])
+        self.assertEqual(
+            self.expr(0),
+            'hl.dsp.window.resize({ x = 300, y = 400, relative = false, '
+            'window = "address:0xa\\"x" })',
+        )
+        self.assertEqual(
+            self.expr(1),
+            'hl.dsp.window.move({ x = 10, y = 20, relative = false, '
+            'window = "address:0xa\\"x" })',
+        )
+
+    def test_toggle_special_escapes_name(self):
+        sm.toggle_special('na"me')
+        self.assertEqual(self.expr(), 'hl.dsp.workspace.toggle_special("na\\"me")')
+
+    def test_toggle_special_without_name_stays_argumentless(self):
+        sm.toggle_special("special")
+        self.assertEqual(self.expr(), "hl.dsp.workspace.toggle_special()")
+
+    def test_focus_window_escapes_address(self):
+        sm.focus_window('0xa"x')
+        self.assertEqual(
+            self.expr(),
+            'hl.dsp.focus({ window = "address:0xa\\"x" })',
+        )
 
 
 class MainEntryTest(unittest.TestCase):
@@ -904,6 +1019,32 @@ class LoadSessionTest(unittest.TestCase):
         with open(self.meta_file, "w", encoding="utf-8") as f:
             f.write("{broken")
         self.assertEqual(sm.load_session(), [{"class": "foot"}])
+
+    def test_wrong_field_type_returns_none(self):
+        self.write([{"class": "foot", "workspace": ["1"]}])
+        self.assertIsNone(sm.load_session())
+        self.assertTrue(any("workspace" in str(call) for call in self.log_mock.call_args_list))
+
+    def test_floating_must_be_bool(self):
+        self.write([{"class": "foot", "floating": "yes"}])
+        self.assertIsNone(sm.load_session())
+
+    def test_geometry_must_be_pairs_of_numbers(self):
+        self.write([{"class": "foot", "at": [1, "2"]}])
+        self.assertIsNone(sm.load_session())
+        self.write([{"class": "foot", "size": [1, 2, 3]}])
+        self.assertIsNone(sm.load_session())
+
+    def test_grouped_must_be_list_of_addresses(self):
+        self.write([{"class": "foot", "grouped": "0xa"}])
+        self.assertIsNone(sm.load_session())
+
+    def test_null_cmd_monitor_layout_are_valid(self):
+        # save_session пишет None для cmd не-терминалов без команды,
+        # layout при неизвестном столе и monitor при отсутствующем ключе.
+        item = {"class": "foot", "cmd": None, "monitor": None, "layout": None}
+        self.write([item])
+        self.assertEqual(sm.load_session(), [item])
 
 
 class VerifyPlacementTest(unittest.TestCase):
@@ -1164,6 +1305,34 @@ class GroupTests(unittest.TestCase):
                 mock.patch.object(sm, "log", lambda _: None):
             sm.restore_groups(session, {0: "0x1"})
         self.assertEqual(dispatched, [])
+
+    def test_restore_groups_escapes_addresses(self):
+        # Адрес группы приходит из session.json (поле grouped) — кавычка в
+        # данных не должна ломать Lua-выражения toggle и group:add.
+        evil = '0x2"; pwned()'
+        session = [
+            entry("a", 0, 0, 100, 100, grouped=["0x1", evil]),
+            entry("b", 0, 0, 100, 100, grouped=["0x1", evil]),
+        ]
+        addresses = {0: "0x1", 1: evil}
+        dispatched = []
+        evalled = []
+        clients_after = [
+            {"address": "0x1", "grouped": ["0x1", evil]},
+            {"address": evil, "grouped": ["0x1", evil]},
+        ]
+        with mock.patch.object(sm, "dispatch", side_effect=lambda e: dispatched.append(e) or True), \
+                mock.patch.object(sm, "eval_lua", side_effect=lambda e: evalled.append(e) or (True, "")), \
+                mock.patch.object(sm, "get_clients", return_value=clients_after), \
+                mock.patch.object(sm.time, "sleep", lambda _: None), \
+                mock.patch.object(sm, "log", lambda _: None):
+            sm.restore_groups(session, addresses)
+        self.assertEqual(dispatched, ['hl.dsp.group.toggle({ window = "address:0x1" })'])
+        self.assertEqual(
+            evalled,
+            ['local w = hl.get_window("address:0x1"); '
+             'if w and w.group then w.group:add(hl.get_window("address:0x2\\"; pwned()")) end'],
+        )
 
 
 class MonitorBindingTests(unittest.TestCase):
