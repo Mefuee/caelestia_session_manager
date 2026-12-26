@@ -16,3 +16,9 @@ Type=oneshot
 # also lets the autosave timer reach Hyprland. session_manager.py itself
 # waits for Hyprland to answer before restoring.
 ExecStart=/bin/sh -c 'sig="$HYPRLAND_INSTANCE_SIGNATURE"; if [ -z "$sig" ]; then sig=$(ls -1t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" 2>/dev/null | head -n1); fi; if [ -n "$sig" ]; then export HYPRLAND_INSTANCE_SIGNATURE="$sig"; fi; systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP XDG_SESSION_TYPE; exec "%h/.local/share/hyprland-session-manager/src/session_manager.py" restore'
+
+[Install]
+# Enabled explicitly on hookless setups (see the comment above); wiring it
+# to graphical-session.target makes `systemctl --user enable` pull the unit
+# in whenever the graphical session starts.
+WantedBy=graphical-session.target

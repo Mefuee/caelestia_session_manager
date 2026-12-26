@@ -582,6 +582,28 @@ class DesktopIndexCacheTests(unittest.TestCase):
         rebuild.assert_called_once()
         self.assertEqual(index["foo"], "/usr/bin/foo")
 
+    def test_non_numeric_built_at_rebuilds(self):
+        # Пункт ревью: в битом кэше built_at может оказаться не-числом
+        # (строка, null, bool, объект). time.time() - built_at для str/None
+        # поднял бы TypeError, который except (OSError, ValueError) не ловит,
+        # и get_desktop_index упал бы. Кэш должен считаться испорченным
+        # и индекс — перестроен.
+        for bad in ("12345", None, True, {"built": "now"}):
+            with self.subTest(built_at=bad):
+                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                cache = {
+                    "built_at": bad,
+                    "dirs": session_manager.desktop_dir_snapshot(),
+                    "index": {"foo": "/usr/bin/stale"},
+                }
+                (self.cache_dir / "desktop-index.json").write_text(
+                    json.dumps(cache), encoding="utf-8")
+                with mock.patch.object(session_manager, "build_desktop_index",
+                                       return_value={"foo": "/usr/bin/foo"}) as rebuild:
+                    index = session_manager.get_desktop_index()
+                rebuild.assert_called_once()
+                self.assertEqual(index, {"foo": "/usr/bin/foo"})
+
 
 class StartupWaitTest(unittest.TestCase):
     """wait_for_hyprland(): poll готовности вместо фиксированного sleep."""
@@ -844,28 +866,89 @@ class DispatchEscapingTest(unittest.TestCase):
         )
 
 
+def _env_without_sig(runtime):
+    """Окружение без HYPRLAND_INSTANCE_SIGNATURE с запиненным XDG_RUNTIME_DIR.
+
+    Без пина XDG_RUNTIME_DIR тесты падали бы на машине с живым Hyprland:
+    резолв нашёл бы настоящий сокет вместо ожидаемого fail-fast."""
+    env = {k: v for k, v in os.environ.items()
+           if k != "HYPRLAND_INSTANCE_SIGNATURE"}
+    env["XDG_RUNTIME_DIR"] = runtime
+    return env
+
+
+def _make_socket(runtime, name, mtime):
+    """Псевдоним инстанса в $runtime/hypr/ — так Hyprland раскладывает сокеты."""
+    sock_dir = os.path.join(runtime, "hypr")
+    os.makedirs(sock_dir, exist_ok=True)
+    path = os.path.join(sock_dir, name)
+    os.makedirs(path, exist_ok=True)
+    os.utime(path, (mtime, mtime))
+
+
 class MainEntryTest(unittest.TestCase):
-    """main(): fail-fast вне Hyprland и коды возврата."""
+    """main(): fail-fast вне Hyprland, резолв сигнатуры и коды возврата."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        # Пустой runtime-каталог: ни одного сокета — fail-fast гарантирован.
+        self.empty_runtime = os.path.join(self._tmp.name, "runtime")
+        os.makedirs(self.empty_runtime)
 
     def test_save_without_hyprland_env_fails_fast(self):
-        env = {k: v for k, v in os.environ.items()
-               if k != "HYPRLAND_INSTANCE_SIGNATURE"}
-        with mock.patch.dict(os.environ, env, clear=True), \
+        with mock.patch.dict(os.environ, _env_without_sig(self.empty_runtime),
+                             clear=True), \
                 mock.patch.object(sm, "save_session") as save, \
-                mock.patch.object(sm, "migrate_legacy_session") as migrate:
+                mock.patch.object(sm, "migrate_legacy_session") as migrate, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
             rc = sm.main(["save"])
         self.assertEqual(rc, 1)
         save.assert_not_called()
         migrate.assert_not_called()
+        self.assertIn("Hyprland недоступен", stderr.getvalue())
 
     def test_restore_without_hyprland_env_fails_fast(self):
-        env = {k: v for k, v in os.environ.items()
-               if k != "HYPRLAND_INSTANCE_SIGNATURE"}
-        with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.object(sm, "restore_session") as restore:
+        with mock.patch.dict(os.environ, _env_without_sig(self.empty_runtime),
+                             clear=True), \
+                mock.patch.object(sm, "restore_session") as restore, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
             rc = sm.main(["restore"])
         self.assertEqual(rc, 1)
         restore.assert_not_called()
+        self.assertIn("Hyprland недоступен", stderr.getvalue())
+
+    def test_save_resolves_signature_from_socket_dir(self):
+        # Регрессия к ревью: save-on-exit systemd запускает без
+        # HYPRLAND_INSTANCE_SIGNATURE — сигнатура должна браться из
+        # самого свежего сокета, а save выполняться, а не падать fail-fast.
+        runtime = os.path.join(self._tmp.name, "rt-save")
+        _make_socket(runtime, "abc123", 100)
+        seen = {}
+
+        def fake_save():
+            seen["sig"] = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+
+        with mock.patch.dict(os.environ, _env_without_sig(runtime), clear=True), \
+                mock.patch.object(sm, "migrate_legacy_session"), \
+                mock.patch.object(sm, "save_session", side_effect=fake_save):
+            rc = sm.main(["save"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["sig"], "abc123")
+
+    def test_restore_resolves_signature_from_socket_dir(self):
+        runtime = os.path.join(self._tmp.name, "rt-restore")
+        _make_socket(runtime, "sig999", 100)
+        seen = {}
+
+        def fake_restore():
+            seen["sig"] = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+
+        with mock.patch.dict(os.environ, _env_without_sig(runtime), clear=True), \
+                mock.patch.object(sm, "restore_session", side_effect=fake_restore):
+            rc = sm.main(["restore"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["sig"], "sig999")
 
     def test_save_with_hyprland_env_runs(self):
         with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "sig"}), \
@@ -888,6 +971,40 @@ class MainEntryTest(unittest.TestCase):
             self.assertEqual(sm.main(["-h"]), 0)
 
 
+class ResolveInstanceSignatureTests(unittest.TestCase):
+    """resolve_instance_signature(): приоритет окружения, свежий сокет, None."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.runtime = os.path.join(self._tmp.name, "runtime")
+        os.makedirs(self.runtime)
+
+    def test_prefers_env_signature(self):
+        _make_socket(self.runtime, "socket-sig", 200)
+        env = _env_without_sig(self.runtime)
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = "env-sig"
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(sm.resolve_instance_signature(), "env-sig")
+
+    def test_picks_newest_socket(self):
+        # Семантика обёртки restore-сервиса: ls -1t | head -n1.
+        _make_socket(self.runtime, "old-sig", 100)
+        _make_socket(self.runtime, "new-sig", 200)
+        with mock.patch.dict(os.environ, _env_without_sig(self.runtime), clear=True):
+            self.assertEqual(sm.resolve_instance_signature(), "new-sig")
+
+    def test_returns_none_for_empty_runtime_dir(self):
+        os.makedirs(os.path.join(self.runtime, "hypr"))
+        with mock.patch.dict(os.environ, _env_without_sig(self.runtime), clear=True):
+            self.assertIsNone(sm.resolve_instance_signature())
+
+    def test_returns_none_when_runtime_dir_missing(self):
+        missing = os.path.join(self._tmp.name, "missing")
+        with mock.patch.dict(os.environ, _env_without_sig(missing), clear=True):
+            self.assertIsNone(sm.resolve_instance_signature())
+
+
 class StatusTests(unittest.TestCase):
     """Пункт 5a: CLI-команда status — диагностика, работает вне Hyprland."""
 
@@ -906,6 +1023,12 @@ class StatusTests(unittest.TestCase):
         env_patcher = mock.patch.dict(os.environ, {}, clear=False)
         env_patcher.start()
         os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+        # Пинюем XDG_RUNTIME_DIR на пустой каталог: без этого на машине с
+        # живым Hyprland resolve_instance_signature() нашёл бы настоящий
+        # сокет, и статус зависел бы от окружения запуска.
+        runtime_dir = os.path.join(self.tmp.name, "runtime")
+        os.makedirs(runtime_dir, exist_ok=True)
+        os.environ["XDG_RUNTIME_DIR"] = runtime_dir
         self.addCleanup(env_patcher.stop)
 
     def run_status(self, *argv):

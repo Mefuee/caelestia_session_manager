@@ -681,7 +681,14 @@ def load_desktop_index():
             cache = json.load(f)
         if not isinstance(cache, dict) or not isinstance(cache.get("index"), dict):
             return None
-        if time.time() - cache.get("built_at", 0) > DESKTOP_INDEX_TTL:
+        built_at = cache.get("built_at", 0)
+        # В битом/чужом файле здесь может оказаться любой тип JSON:
+        # time.time() - built_at для str/None поднял бы TypeError, который
+        # except ниже не ловит. Любое не-число (и bool — формально int)
+        # считаем испорченным кэшем и перестраиваем индекс.
+        if isinstance(built_at, bool) or not isinstance(built_at, (int, float)):
+            return None
+        if time.time() - built_at > DESKTOP_INDEX_TTL:
             return None
         if cache.get("dirs") != desktop_dir_snapshot():
             return None
@@ -1566,6 +1573,37 @@ def restore_session():
             set_animations_enabled(True)
 
 
+def resolve_instance_signature():
+    """Сигнатура инстанса Hyprland для hyprctl или None, если сессии нет.
+
+    Приоритет у HYPRLAND_INSTANCE_SIGNATURE. Если переменная не задана —
+    например, systemd-пользовательский менеджер не получил её при импорте
+    окружения (путь save-on-exit при выходе из сессии) — берём самый свежий
+    сокет в $XDG_RUNTIME_DIR/hypr/: те же семантики, что и обёртка в
+    hyprland-session-restore.service (ls -1t | head -n1)."""
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if sig:
+        return sig
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    sock_dir = os.path.join(runtime, "hypr")
+    try:
+        names = os.listdir(sock_dir)
+    except OSError:
+        return None
+    if not names:
+        return None
+
+    def mtime(name):
+        try:
+            return os.path.getmtime(os.path.join(sock_dir, name))
+        except OSError:
+            return 0.0
+
+    # Самый свежий по mtime; при равенстве — лексикографически, чтобы
+    # выбор не зависел от порядка выдачи каталога.
+    return max(names, key=lambda name: (mtime(name), name))
+
+
 def status():
     """Диагностика: состояние файла сессии и доступность Hyprland.
 
@@ -1605,10 +1643,19 @@ def status():
                 f"{cls} ×{count}" for cls, count in sorted(classes.items())))
             print("  воркспейсы: " + ", ".join(
                 f"{ws} ×{count}" for ws, count in sorted(workspaces.items())))
-    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        print("Hyprland: недоступен (HYPRLAND_INSTANCE_SIGNATURE не задан)")
+    sig = resolve_instance_signature()
+    if not sig:
+        print("Hyprland: недоступен (нет HYPRLAND_INSTANCE_SIGNATURE и сокета "
+              "в $XDG_RUNTIME_DIR/hypr/)")
         return
-    monitors = get_monitors()
+    # hyprctl подключается по сигнатуре из окружения — экспортируем её,
+    # даже если пришли из сокета.
+    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+    try:
+        monitors = get_monitors()
+    except Exception:
+        print("Hyprland: не отвечает (hyprctl monitors завершился с ошибкой)")
+        return
     if monitors:
         names = ", ".join(m.get("name", "?") for m in monitors)
         print(f"Hyprland: отвечает, мониторы: {names}")
@@ -1619,9 +1666,12 @@ def status():
 def main(argv=None):
     """Точка входа. Возвращает код возврата процесса.
 
-    Без HYPRLAND_INSTANCE_SIGNATURE (скрипт запустили вне сессии Hyprland —
-    например, из systemd-таймера до логина) сразу выходим с понятной
-    ошибкой и кодом 1: hyprctl всё равно не сможет подключиться.
+    save/restore требуют живой Hyprland: сигнатура инстанса берётся из
+    HYPRLAND_INSTANCE_SIGNATURE, а если она не задана (например, systemd-
+    пользовательский менеджер не получил её при импорте окружения — путь
+    save-on-exit при выходе из сессии) — выводится из самого свежего сокета
+    в $XDG_RUNTIME_DIR/hypr/. Если сокета тоже нет, сессии Hyprland нет и
+    выхода сразу с понятной ошибкой и кодом 1.
     Исключение — status: он и для запуска вне сессии и задуман."""
     argv = list(sys.argv[1:] if argv is None else argv)
     arg = argv[0] if argv else ""
@@ -1635,13 +1685,20 @@ def main(argv=None):
         status()
         return 0
     if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        print(
-            "HYPRLAND_INSTANCE_SIGNATURE не задан: скрипт запущен вне сессии "
-            "Hyprland. Запускайте save/restore из lua-хука Hyprland или "
-            "systemd-сервиса с импортированным окружением.",
-            file=sys.stderr,
-        )
-        return 1
+        sig = resolve_instance_signature()
+        if not sig:
+            print(
+                "Hyprland недоступен: HYPRLAND_INSTANCE_SIGNATURE не задан, "
+                "и сокет инстанса не найден в ${XDG_RUNTIME_DIR:-/run/user/"
+                "<uid>}/hypr/. Скрипт запущен вне сессии Hyprland. Запускайте "
+                "save/restore из lua-хука Hyprland или systemd-сервиса с "
+                "импортированным окружением.",
+                file=sys.stderr,
+            )
+            return 1
+        # Экспортируем найденную сигнатуру, чтобы hyprctl в дочерних
+        # процессах подключился к нужному инстансу.
+        os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = sig
     migrate_legacy_session()
     if arg == "save":
         save_session()

@@ -21,10 +21,29 @@ export XDG_STATE_HOME="$TEST_HOME/.local/state"
 export XDG_CACHE_HOME="$TEST_HOME/.cache"
 
 # Never let installer/uninstaller tests reach the real user service manager.
+# The stub is not a pure no-op: `enable` succeeds only for units that exist
+# and carry an [Install] section — exactly what real systemctl requires.
+# That lets the smoke test catch a unit that cannot actually be enabled.
 MOCK_BIN="$TEST_HOME/bin"
 mkdir -p -- "$MOCK_BIN"
 cat > "$MOCK_BIN/systemctl" <<'EOF'
 #!/bin/sh
+# Minimal systemctl stub for the smoke test.
+[ "$1" = "--user" ] && shift
+[ "$1" = "enable" ] || exit 0
+shift
+for unit in "$@"; do
+    case "$unit" in -*) continue ;; esac
+    unit_path="$HOME/.config/systemd/user/$unit"
+    if [ ! -f "$unit_path" ]; then
+        echo "mock systemctl: unknown unit: $unit" >&2
+        exit 1
+    fi
+    if ! grep -q '^\[Install\]' "$unit_path"; then
+        echo "mock systemctl: $unit has no [Install] section, cannot be enabled" >&2
+        exit 1
+    fi
+done
 exit 0
 EOF
 chmod +x "$MOCK_BIN/systemctl"
@@ -56,6 +75,14 @@ step "fresh install"
 grep -qF "$LOADER" "$HOOK"
 grep -qF 'hl.on("hyprland.shutdown"' "$LUA"
 echo "layout ok"
+
+step "restore service is enable-able (has [Install])"
+# restore-юнит ставится выключенным (вместе с lua-хуком он восстановил бы
+# сессию дважды), но hookless-конфигурации должны иметь возможность его
+# включить. Стаб systemctl выше падает на `enable` для юнита без секции
+# [Install] — именно этот случай и проверяем.
+systemctl --user enable hyprland-session-restore.service
+echo "enable ok"
 
 step "uninstall (--purge) after a clean install"
  "$REPO_DIR/uninstall.sh" --purge

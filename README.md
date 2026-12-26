@@ -63,7 +63,11 @@ settles correctly.
 The `import-environment` step is what lets the *systemd user manager* (and
 therefore the timer) talk to Hyprland: the save service is guarded by
 `ConditionEnvironment=HYPRLAND_INSTANCE_SIGNATURE` and silently does nothing
-outside a Hyprland session.
+outside a Hyprland session. The save-on-exit service stops the session before
+the user manager can import that variable, so `session_manager.py` falls back
+to the newest socket in `$XDG_RUNTIME_DIR/hypr/` itself — same semantics as
+the restore unit's wrapper. Only when no socket exists at all does it exit
+with a clean error.
 
 ## Requirements
 
